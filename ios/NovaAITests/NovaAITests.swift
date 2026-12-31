@@ -31,6 +31,25 @@ final class NovaAITests: XCTestCase {
     func testMultilineQuoteIsOneCopyableBlock() {
         XCTAssertEqual(NovaMarkdown.parse("> First line\n> Second line\n>\n> Third line"), [.quote("First line\nSecond line\n\nThird line")])
     }
+    func testSSEEventsWithoutBlankSeparators() throws {
+        let first = #"data: {"seq":1,"job":"j","kind":"content","payload":{"text":"При"},"created":1}"#
+        let second = #"data: {"seq":2,"job":"j","kind":"content","payload":{"text":"вет!"},"created":2}"#
+        XCTAssertNil(try NovaStreamLine.event(from: "id: 1"))
+        XCTAssertNil(try NovaStreamLine.event(from: ": keep-alive"))
+        XCTAssertEqual(try NovaStreamLine.event(from: first)?.text, "При")
+        XCTAssertEqual(try NovaStreamLine.event(from: second)?.text, "вет!")
+    }
+    func testHTMLPreviewPolicy() {
+        let html = "<html><body><h1>Test</h1></body></html>"
+        XCTAssertTrue(NovaHTMLDocument.canPreview(language: "HTML", code: html))
+        XCTAssertTrue(NovaHTMLDocument.canPreview(language: "", code: html))
+        XCTAssertFalse(NovaHTMLDocument.canPreview(language: "swift", code: html))
+        XCTAssertFalse(NovaHTMLDocument.canPreview(language: "html", code: String(repeating: "x", count: 512_001)))
+        let isolated = NovaHTMLDocument.isolated(html)
+        XCTAssertTrue(isolated.contains("script-src 'none'"))
+        XCTAssertTrue(isolated.contains("connect-src 'none'"))
+        XCTAssertTrue(isolated.hasSuffix(html))
+    }
     func testVisualSchemaValidation() throws {
         let value=try JSONDecoder().decode(NovaVisual.self,from:Data(#"{"type":"bar","title":"Test","points":[{"label":"A","value":2}]}"#.utf8))
         XCTAssertTrue(value.isValid)
@@ -38,3 +57,4 @@ final class NovaAITests: XCTestCase {
         XCTAssertFalse(invalid.isValid)
     }
 }
+
