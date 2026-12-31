@@ -65,7 +65,8 @@ struct AgentEvent: Codable, Identifiable {
 struct Approval: Decodable, Identifiable { let id: String; let job: String; let action: JSONValue; let status: String }
 struct Device: Decodable, Identifiable { let id: String; let name: String; let revoked: Int }
 struct GPU: Decodable { let name: String; let utilization: Double?; let temperature: Double?; let vram_used: Double?; let vram_total: Double?; let clock_mhz: Double?; let power_w: Double? }
-struct Metrics: Decodable { let computer: String; let os: String; let cpu: String?; let cpu_percent: Double?; let ram_total: Double?; let ram_used: Double?; let cpu_temperature: Double?; let gpu: [GPU]; let uptime: Int }
+struct DiskMetric: Decodable { let name:String; let total:Double; let used:Double }
+struct Metrics: Decodable { let computer: String; let os: String; let cpu: String?; let cpu_percent: Double?; let ram_total: Double?; let ram_used: Double?; let cpu_temperature: Double?; let gpu: [GPU]; let uptime: Int; let disks:[DiskMetric]? }
 struct FileContent: Decodable { let content: String }
 struct Attachment: Identifiable { let id = UUID(); let name: String; let mime: String; let data: Data }
 struct APIError: LocalizedError { let message: String; var errorDescription: String? { message } }
