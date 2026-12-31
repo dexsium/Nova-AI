@@ -85,7 +85,7 @@ final class QRController:UIViewController,AVCaptureMetadataOutputObjectsDelegate
     func metadataOutput(_ output:AVCaptureMetadataOutput,didOutput metadataObjects:[AVMetadataObject],from connection:AVCaptureConnection){if let code=metadataObjects.first as? AVMetadataMachineReadableCodeObject,let value=code.stringValue,let result{self.result=nil;session.stopRunning();result(value)}}
 }
 // Nova AI visual language: neutral surfaces, indigo accent, native typography.
-private enum NovaPalette {
+enum NovaPalette {
     static let accent = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark ? UIColor(red: 0.71, green: 0.72, blue: 1, alpha: 1) : UIColor(red: 0.31, green: 0.32, blue: 0.65, alpha: 1)
     })
@@ -451,15 +451,7 @@ struct ChatView: View {
 }
 private struct NovaMessageText: View {
     let content: String
-    var body: some View {
-        Group {
-            if let formatted = try? AttributedString(markdown: content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
-                Text(formatted)
-            } else { Text(content) }
-        }
-        .font(.body).lineSpacing(5).textSelection(.enabled)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
+    var body: some View { NovaRenderedMessage(content: content) }
 }
 struct MessageView: View {
     let message: Message
@@ -719,18 +711,133 @@ struct JobDetail:View {
         if !job.terminal {Button("Остановить",role:.destructive){Task{await state.stop(job.id)}}}
     }.padding()}.navigationTitle("Задание").task{state.watch(job)}}
 }
-struct ComputerView:View {
-    @EnvironmentObject var state:NovaState
-    var body:some View{NavigationStack{ScrollView{VStack(alignment:.leading,spacing:14){
-        if let m=state.metrics {
-            Text(m.computer).font(.title.bold());Text(m.os).font(.caption).foregroundStyle(.secondary)
-            metric("CPU",m.cpu_percent.map{String(format:"%.0f %%",$0)});metric("RAM",m.ram_used.map{String(format:"%.1f ГБ",$0/1073741824)})
-            if let gpu=m.gpu.first {Text(gpu.name).font(.headline);metric("GPU",gpu.utilization.map{String(format:"%.0f %%",$0)});metric("VRAM",gpu.vram_used.map{String(format:"%.0f МБ",$0)});metric("Температура",gpu.temperature.map{String(format:"%.0f °C",$0)});metric("Энергопотребление",gpu.power_w.map{String(format:"%.0f Вт",$0)})
-                Chart(Array(state.gpuHistory.enumerated()),id:\.offset){item in LineMark(x:.value("Отсчёт",item.offset),y:.value("GPU",item.element)).foregroundStyle(NovaPalette.accent)}.chartYScale(domain:0...100).frame(height:150)
-            }else{Text("Данные GPU недоступны").foregroundStyle(.secondary)}
-        }else{ProgressView("Получение показателей")}
-    }.padding()}.background(NovaPalette.canvas).navigationTitle("Компьютер").task{while !Task.isCancelled{await state.monitor();try? await Task.sleep(for:.seconds(8))}}}}
-    func metric(_ title:String,_ value:String?)->some View{HStack{Text(title).foregroundStyle(.secondary);Spacer();Text(value ?? "Нет данных").font(.headline)}.padding().background(.thinMaterial,in:RoundedRectangle(cornerRadius:14))}
+struct ComputerView: View {
+    @EnvironmentObject var state: NovaState
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 15) {
+                    if let m = state.metrics {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "desktopcomputer").font(.system(size: 32, weight: .light)).foregroundStyle(NovaPalette.accent)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(m.computer).font(.title2.bold())
+                                Text(m.os).font(.caption).foregroundStyle(.secondary)
+                                Text("Host работает " + uptime(m.uptime)).font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                        }.padding(.bottom, 5)
+                        resourceCard("Процессор",icon:"cpu") {
+                            if let cpu = m.cpu { Text(cpu).font(.subheadline).foregroundStyle(.secondary) }
+                            percentBar("Загрузка CPU",m.cpu_percent)
+                            if let temp = m.cpu_temperature { valueRow("Температура",value: format(temp," °C")) }
+                        }
+                        resourceCard("Оперативная память",icon:"memorychip") {
+                            memoryBar(total:m.ram_total.map{$0/1073741824},used:m.ram_used.map{$0/1073741824},unit:" ГБ")
+                        }
+                        if m.gpu.isEmpty {
+                            resourceCard("Видеокарты", icon:"rectangle.on.rectangle") { Text("Данные GPU недоступны").foregroundStyle(.secondary).font(.subheadline) }
+                        }
+                        ForEach(Array(m.gpu.enumerated()), id: \.offset) { index, gpu in
+                            resourceCard("GPU \(index + 1)", icon:"rectangle.on.rectangle") {
+                                Text(gpu.name).font(.subheadline.weight(.semibold))
+                                percentBar("Загрузка GPU",gpu.utilization)
+                                Divider()
+                                Text("Видеопамять (VRAM)").font(.subheadline.weight(.medium))
+                                memoryBar(total:gpu.vram_total.map{$0/1024},used:gpu.vram_used.map{$0/1024},unit:" ГБ")
+                                Divider()
+                                valueRow("Температура",value:format(gpu.temperature," °C"))
+                                valueRow("Потребление",value:format(gpu.power_w," Вт"))
+                                valueRow("Частота",value:format(gpu.clock_mhz," МГц"))
+                                if index == 0 && !state.gpuHistory.isEmpty {
+                                    Text("Загрузка за последние минуты").font(.caption).foregroundStyle(.secondary)
+                                    Chart(Array(state.gpuHistory.enumerated()),id:\.offset) { item in
+                                        LineMark(x:.value("Отсчёт",item.offset),y:.value("GPU",item.element))
+                                            .foregroundStyle(NovaPalette.accent)
+                                        AreaMark(x:.value("Отсчёт",item.offset),y:.value("GPU",item.element))
+                                            .foregroundStyle(NovaPalette.accent.opacity(0.13))
+                                    }.chartYScale(domain:0...100).chartXAxis(.hidden).frame(height:105)
+                                }
+                            }
+                        }
+                        if let disks = m.disks, !disks.isEmpty {
+                            resourceCard("Накопители",icon:"internaldrive") {
+                                ForEach(Array(disks.enumerated()),id:\.offset) { index,disk in
+                                    if index > 0 { Divider() }
+                                    Text(disk.name).font(.subheadline.weight(.medium))
+                                    memoryBar(total:disk.total/1073741824,used:disk.used/1073741824,unit:" ГБ")
+                                }
+                            }
+                        }
+                    } else { ProgressView("Получение показателей").frame(maxWidth:.infinity).padding(.top,40) }
+                }.padding(16).frame(maxWidth:700).frame(maxWidth:.infinity)
+            }.background(NovaPalette.canvas).navigationTitle("Компьютер")
+                .refreshable { await state.monitor() }
+                .task {
+                    while !Task.isCancelled {
+                        await state.monitor()
+                        try? await Task.sleep(for:.seconds(8))
+                    }
+                }
+        }
+    }
+    private func resourceCard<Content:View>(_ title:String,icon:String,@ViewBuilder content:()->Content)->some View {
+        VStack(alignment:.leading,spacing:12) {
+            Label(title,systemImage:icon).font(.headline).foregroundStyle(NovaPalette.accent)
+            content()
+        }.padding(16).frame(maxWidth:.infinity,alignment:.leading)
+            .background(NovaPalette.surface,in:RoundedRectangle(cornerRadius:20))
+            .overlay { RoundedRectangle(cornerRadius:20).strokeBorder(NovaPalette.line).allowsHitTesting(false) }
+    }
+    private func format(_ value:Double?,_ unit:String)->String {
+        guard let value,value.isFinite else{return "—"}
+        return value.formatted(.number.precision(.fractionLength(0...1))) + unit
+    }
+    private func uptime(_ seconds:Int)->String {
+        let minutes=max(0,seconds)/60
+        return "\(minutes/60) ч \(minutes%60) мин"
+    }
+    private func valueRow(_ label:String,value:String)->some View {
+        HStack { Text(label).foregroundStyle(.secondary);Spacer();Text(value).monospacedDigit().fontWeight(.medium) }.font(.subheadline)
+    }
+    private func percentBar(_ label:String,_ value:Double?)->some View {
+        VStack(spacing:8) {
+            valueRow(label,value:format(value," %"))
+            if let value,value.isFinite {
+                ProgressView(value:min(100,max(0,value)),total:100).tint(NovaPalette.accent)
+            }
+        }
+    }
+    private func memoryBar(total:Double?,used:Double?,unit:String)->some View {
+        VStack(alignment:.leading,spacing:9) {
+            if let total,let used,total.isFinite,used.isFinite,total>0 {
+                let active=min(total,max(0,used))
+                let free=max(0,total-active)
+                HStack(alignment:.firstTextBaseline) {
+                    Text(format(active,unit)).font(.title3.weight(.semibold)).monospacedDigit()
+                    Text("из " + format(total,unit)).font(.subheadline).foregroundStyle(.secondary)
+                    Spacer(minLength:4)
+                    Text(format(active/total*100," %")).font(.caption.weight(.medium)).monospacedDigit()
+                }
+                ProgressView(value:active,total:total).tint(NovaPalette.accent)
+                HStack {
+                    VStack(alignment:.leading,spacing:3) {
+                        Label("Занято",systemImage:"circle.fill").font(.caption).foregroundStyle(NovaPalette.accent)
+                        Text(format(active,unit)).font(.subheadline.weight(.medium)).monospacedDigit()
+                    }
+                    Spacer()
+                    VStack(alignment:.trailing,spacing:3) {
+                        Text("Свободно").font(.caption).foregroundStyle(.secondary)
+                        Text(format(free,unit)).font(.subheadline.weight(.medium)).monospacedDigit()
+                    }
+                }
+                valueRow("Всего",value:format(total,unit))
+            } else {
+                valueRow("Всего",value:format(total,unit));valueRow("Занято",value:format(used,unit))
+                valueRow("Свободно",value:"Нет данных")
+            }
+        }
+    }
 }
 struct SettingsView:View {
     @EnvironmentObject var state:NovaState
