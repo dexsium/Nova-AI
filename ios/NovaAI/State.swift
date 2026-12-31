@@ -1,6 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
+import PDFKit
 @MainActor final class NovaState: ObservableObject {
     @Published var endpoints:[Endpoint] = []
     @Published var current:Endpoint?
@@ -29,6 +30,8 @@ import UIKit
         didSet { UserDefaults.standard.set(reasoningEffort, forKey:"reasoningEffort") }
     }
     @Published var attachments:[Attachment]=[]
+    @Published var availablePlugins:[NovaPlugin]=[]
+    @Published var selectedPlugin:NovaPlugin?
     @Published var busy=false
     private var api:API?
     private var watcher:Task<Void,Never>?
@@ -37,7 +40,7 @@ import UIKit
         if let first=endpoints.first { select(first) }
     }
     func select(_ endpoint:Endpoint) {
-        watcher?.cancel(); current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil
+        watcher?.cancel(); current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;availablePlugins=[];selectedPlugin=nil;attachments=[]
         guard let token=Keychain.get(endpoint.host_id) else { error="Компьютер не сопряжён"; return }
         do { api=try API(endpoint:endpoint,token:token); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
     }
@@ -62,7 +65,7 @@ import UIKit
     func disconnect() {
         watcher?.cancel(); api=nil; connected=false
         if let ep=current { Keychain.delete(ep.id); endpoints.removeAll {$0.id==ep.id}; UserDefaults.standard.set(try? JSONEncoder().encode(endpoints),forKey:"hosts") }
-        current=nil; activeChat=nil; messages=[];events=[];liveContent="";chats=[];jobs=[]
+        current=nil; activeChat=nil; messages=[];events=[];liveContent="";chats=[];jobs=[];selectedPlugin=nil;availablePlugins=[];attachments=[]
     }
     private var cacheURL:URL? {
         guard let id=current?.id else {return nil}
@@ -79,6 +82,8 @@ import UIKit
             let status:HostStatus=try await api.get("/v1/status")
             guard status.host_id==current?.id else {throw APIError(message:"Неверный Host")}
             connected=true;strata=status.strata;models=status.models
+            availablePlugins=(status.internet_tools ?? []).compactMap(NovaPlugin.init(rawValue:))
+            if let selectedPlugin, !availablePlugins.contains(selectedPlugin) { self.selectedPlugin=nil }
             if !models.contains(where:{$0.id==model}) {model=models.first?.id ?? ""}
             chats=try await api.get("/v1/chats"); jobs=try await api.get("/v1/jobs");projects=try await api.get("/v1/projects")
             approvals=try await api.get("/v1/approvals")
@@ -97,7 +102,7 @@ import UIKit
         guard let api else{return}
         do{let _:JSONValue=try await api.get("/v1/chats/"+id+"/update",body:fields);await refresh()}catch{self.error=error.localizedDescription}
     }
-    func newChat() {watcher?.cancel();activeChat=nil;activeJob=nil;messages=[];events=[];liveContent="";project=nil}
+    func newChat() {watcher?.cancel();activeChat=nil;activeJob=nil;messages=[];events=[];liveContent="";project=nil;selectedPlugin=nil;attachments=[]}
     func open(_ chat:Chat) async {
         newChat();activeChat=chat.id
         if let latest = jobs.filter({$0.chat == chat.id}).max(by: {$0.created < $1.created}), let id=latest.project, projects.contains(where: {$0.id == id}) { project=id }
@@ -115,10 +120,11 @@ import UIKit
         if ["low","medium","high"].contains(reasoningEffort), var options=body["options"] as? [String:Any] {
             options["reasoning_effort"]=reasoningEffort; body["options"]=options
         }
+        if let selectedPlugin, var options=body["options"] as? [String:Any] { options["plugin"]=selectedPlugin.rawValue;body["options"]=options }
         if let activeChat {body["chat"]=activeChat}
         if let project {body["project"]=project}
         do {
-            let job:Job=try await api.get("/v1/jobs",body:body);activeChat=job.chat;attachments=[]
+            let job:Job=try await api.get("/v1/jobs",body:body);activeChat=job.chat;attachments=[];selectedPlugin=nil
             messages=try await api.get("/v1/chats/"+job.chat+"/messages");saveMessages(job.chat);watch(job)
         } catch {self.error=error.localizedDescription}
     }
@@ -172,14 +178,49 @@ import UIKit
     func openPushJob() async {guard let api,let id=UserDefaults.standard.string(forKey:"pushJob") else{return};do{let job:Job=try await api.get("/v1/jobs/"+id);activeChat=job.chat;watch(job);UserDefaults.standard.removeObject(forKey:"pushJob")}catch{self.error=error.localizedDescription}}
     func settings() async {guard let api else{return};do {devices=try await api.get("/v1/devices");skills=try await api.get("/v1/skills")}catch{self.error=error.localizedDescription}}
     func revoke(_ id:String) async {guard let api else{return};do {let _:JSONValue=try await api.get("/v1/devices/"+id+"/revoke",body:[:]);await settings()}catch{self.error=error.localizedDescription}}
+    func addImage(_ image:UIImage, name:String) {
+        guard attachments.count<4 else { error="Можно прикрепить не более четырёх файлов";return }
+        guard image.size.width>0,image.size.height>0 else { error="Некорректное изображение";return }
+        // Normalize orientation and strip camera metadata; fit the Host's 1.5 MB limit.
+        for maxSide in [1600.0,1200.0,800.0,480.0] {
+            let scale=min(1,CGFloat(maxSide)/max(image.size.width,image.size.height))
+            let size=CGSize(width:max(1,image.size.width*scale),height:max(1,image.size.height*scale))
+            let format=UIGraphicsImageRendererFormat();format.scale=1;format.opaque=true
+            let resized=UIGraphicsImageRenderer(size:size,format:format).image { context in
+                context.cgContext.setFillColor(UIColor.white.cgColor); context.cgContext.fill(CGRect(origin:.zero,size:size))
+                image.draw(in:CGRect(origin:.zero,size:size))
+            }
+            for quality in [0.85,0.65,0.45] {
+                if let data=resized.jpegData(compressionQuality:quality),data.count<=1_500_000 {
+                    attachments.append(Attachment(name:name+".jpg",mime:"image/jpeg",data:data));return
+                }
+            }
+        }
+        error="Не удалось уменьшить изображение до допустимого размера"
+    }
     func addFile(_ url:URL) {
         let scoped=url.startAccessingSecurityScopedResource();defer{if scoped{url.stopAccessingSecurityScopedResource()}}
-        guard attachments.count<4,let data=try? Data(contentsOf:url),data.count<=1_500_000 else {error="Файл слишком большой или превышен лимит вложений";return}
+        guard attachments.count<4 else {error="Можно прикрепить не более четырёх файлов";return}
         let type=UTType(filenameExtension:url.pathExtension)
-        let mime=type?.preferredMIMEType ?? "text/plain"
-        let accepted=["image/png","image/jpeg","image/webp","text/plain","application/json"]
-        if accepted.contains(mime) {attachments.append(Attachment(name:url.lastPathComponent,mime:mime,data:data))}
-        else if String(data:data,encoding:.utf8) != nil {attachments.append(Attachment(name:url.lastPathComponent,mime:"text/plain",data:data))}
-        else {error="Поддерживаются текстовые файлы и изображения"}
+        let limit=(type?.conforms(to:.image) == true) ? 30_000_000 : (type?.conforms(to:.pdf) == true ? 20_000_000 : 1_500_000)
+        guard let size=try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize,size<=limit,
+              let data=try? Data(contentsOf:url),data.count<=limit else {error="Файл недоступен или слишком большой";return}
+        if type?.conforms(to:.image) == true {
+            guard let image=UIImage(data:data) else {error="Не удалось открыть изображение";return}
+            addImage(image,name:url.deletingPathExtension().lastPathComponent);return
+        }
+        if type?.conforms(to:.pdf) == true {
+            guard let pdf=PDFDocument(data:data), !pdf.isLocked, pdf.pageCount<=100 else {error="PDF закрыт паролем, повреждён или содержит более 100 страниц";return}
+            var text=""
+            for index in 0..<pdf.pageCount {
+                text += (pdf.page(at:index)?.string ?? "") + "\n"
+                if text.count>100_000 {error="PDF содержит слишком много текста. Разделите его на части.";return}
+            }
+            guard !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {error="В PDF нет извлекаемого текста. Для сканов требуется распознавание.";return}
+            attachments.append(Attachment(name:url.lastPathComponent,mime:"text/plain",data:Data(text.utf8)));return
+        }
+        guard let text=String(data:data,encoding:.utf8),text.count<=100_000 else {error="Поддерживаются текстовые файлы, PDF с текстом и изображения. Текст — не более 100 000 символов.";return}
+        let mime=type?.preferredMIMEType == "application/json" ? "application/json" : "text/plain"
+        attachments.append(Attachment(name:url.lastPathComponent,mime:mime,data:data))
     }
 }
