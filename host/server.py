@@ -9,7 +9,14 @@ class Server(ThreadingHTTPServer):
     def __init__(self,address,runtime,cert=None,key=None):
         ip=ipaddress.ip_address(address[0])
         if not ip.is_loopback and not (cert and key): raise ValueError("TLS is required outside loopback")
-        self.runtime=runtime; self.rate={}; self.rate_lock=threading.Lock(); self.slots=threading.BoundedSemaphore(32)
+        self.runtime=runtime; self.remote_address=None
+        if cert and key:
+            try:
+                from relay.tunnel import load_settings
+                relay=load_settings()
+                if relay: self.remote_address=f"https://{relay['server']}:{relay['port']}"
+            except (OSError,ValueError,KeyError,ImportError): pass
+        self.rate={}; self.rate_lock=threading.Lock(); self.slots=threading.BoundedSemaphore(32)
         super().__init__(address,Handler)
         if cert and key:
             ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.minimum_version=ssl.TLSVersion.TLSv1_2
@@ -55,10 +62,11 @@ class Handler(BaseHTTPRequestHandler):
             device=s.authenticate(token[7:] if token.startswith("Bearer ") else "")
             if not device: return self.reply(401,{"error":"Unauthorized"})
             if method=="GET":
+                if path=="/v1/ping": return self.reply(200,{"host_id":rt.config["host_id"]})
                 if path=="/v1/status":
                     try: models=rt.provider.models(); strata=True
                     except Exception: models=[]; strata=False
-                    return self.reply(200,{"host_id":rt.config["host_id"],"strata":strata,"models":models,"active_jobs":len(rt.cancels),"internet_tools":["web_search","get_weather"] if rt.config.get("internet_enabled",True) is True else [],"capabilities":{"chat":True,"agent":True,"model_control":False}})
+                    return self.reply(200,{"host_id":rt.config["host_id"],"strata":strata,"models":models,"active_jobs":len(rt.cancels),"remote_address":self.server.remote_address,"internet_tools":["web_search","get_weather"] if rt.config.get("internet_enabled",True) is True else [],"capabilities":{"chat":True,"agent":True,"model_control":False}})
                 if path=="/v1/models": return self.reply(200,{"data":rt.provider.models()})
                 if path=="/v1/metrics": return self.reply(200,metrics())
                 if path=="/v1/projects": return self.reply(200,[{"id":k,"name":v["name"],"path":v["path"],"mode":v.get("mode","read_only")} for k,v in rt.config.get("projects",{}).items()])
