@@ -26,6 +26,25 @@ class InternetTests(unittest.TestCase):
         with patch("host.internet._fetch",return_value="<html>blocked</html>"):
             with self.assertRaises(RuntimeError): internet.search("news")
 
+    def test_weather_fallback_and_source(self):
+        fixture={"current_condition":[{"temp_C":"-8","FeelsLikeC":"-12","humidity":"93","windspeedKmph":"6","weatherCode":"122"}],
+                 "nearest_area":[{"areaName":[{"value":"Omsk"}]}],
+                 "weather":[{"date":"2026-12-31","maxtempC":"-6","mintempC":"-9","hourly":[{"weatherCode":"122"}]}]}
+        with patch("host.internet._json",side_effect=[RuntimeError("DNS resolution failed"),fixture]):
+            result=internet.weather("Omsk")
+        self.assertEqual(result["source"],"wttr.in")
+        self.assertEqual(result["current"]["temperature_2m"],-8)
+        self.assertEqual(result["daily"]["weather_code"],[3])
+        from host.visuals import weather_card
+        self.assertIn("wttr.in",weather_card(result)["source"])
+
+    def test_search_fallback(self):
+        rss='<rss><channel><item><title>News</title><link>https://example.org/</link><description>Summary</description></item></channel></rss>'
+        with patch("host.internet._fetch",side_effect=[RuntimeError("HTTP 429"),rss]):
+            result=internet.search("public news")
+        self.assertEqual(result["source"],"Bing")
+        self.assertEqual(result["results"][0]["title"],"News")
+
     def test_invalid_args_and_cancel(self):
         with self.assertRaises(ValueError): internet.call("web_search",{"query":"x","url":"http://localhost"},threading.Event())
         cancel=threading.Event();cancel.set()
