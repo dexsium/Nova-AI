@@ -172,7 +172,7 @@ struct ChatView: View {
         !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.busy && state.connected && !state.model.isEmpty && (state.mode == "chat" || state.project != nil)
     }
     private var connection: String {
-        state.connected ? (state.strata ? "Host и Strata в сети" : "Host в сети · Strata недоступна") : "Нет соединения"
+        state.connected ? "Подключен" : "Нет соединения"
     }
     var body: some View {
         NavigationStack {
@@ -205,11 +205,11 @@ struct ChatView: View {
                 history = true
             }
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text("Nova AI").font(.system(size: 20, weight: .semibold))
+                Text("Nova AI").font(.system(size: 20, weight: .semibold))
+                HStack(spacing: 5) {
                     Circle().fill(state.connected ? Color.green : Color.orange).frame(width: 7, height: 7)
+                    Text(connection).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
-                Text(connection).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 4)
             NovaIconButton(icon: "square.and.pencil", title: "Новый чат") {
