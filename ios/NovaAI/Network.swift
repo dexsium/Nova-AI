@@ -62,6 +62,16 @@ struct AgentEvent: Codable, Identifiable {
     var id: Int { seq }
     var text: String { payload["text"]?.string ?? JSONValue.object(payload).formatted }
 }
+enum NovaStreamLine {
+    static func event(from line: String) throws -> AgentEvent? {
+        // Nova Host sends each JSON event on a single data: line. AsyncBytes.lines
+        // need not preserve blank separators; never wait for them before decoding.
+        guard line.hasPrefix("data:") else { return nil }
+        let payload = String(line.dropFirst(5))
+        guard !payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return try JSONDecoder().decode(AgentEvent.self, from: Data(payload.utf8))
+    }
+}
 struct Approval: Decodable, Identifiable { let id: String; let job: String; let action: JSONValue; let status: String }
 struct Device: Decodable, Identifiable { let id: String; let name: String; let revoked: Int }
 struct GPU: Decodable { let name: String; let utilization: Double?; let temperature: Double?; let vram_used: Double?; let vram_total: Double?; let clock_mhz: Double?; let power_w: Double? }
@@ -125,18 +135,15 @@ final class API: @unchecked Sendable {
         return try JSONDecoder().decode(T.self,from:data)
     }
     func stream(_ job: String, after: Int, receive: @escaping @MainActor (AgentEvent)->Void) async throws {
-        let (bytes,response)=try await session.bytes(for:request("/v1/jobs/"+job+"/stream?after="+String(after)))
+        var streamRequest=try request("/v1/jobs/"+job+"/stream?after="+String(after))
+        streamRequest.setValue("text/event-stream",forHTTPHeaderField:"Accept")
+        streamRequest.setValue("no-cache",forHTTPHeaderField:"Cache-Control")
+        let (bytes,response)=try await session.bytes(for:streamRequest)
         guard let r=response as? HTTPURLResponse, r.statusCode==200 else { throw APIError(message:"Поток недоступен") }
-        var data:[String]=[]
         for try await line in bytes.lines {
             try Task.checkCancellation()
-            if line.isEmpty {
-                if !data.isEmpty, let d=data.joined(separator:"\n").data(using:.utf8) {
-                    let event=try JSONDecoder().decode(AgentEvent.self,from:d)
-                    await receive(event)
-                }
-                data=[]
-            } else if line.hasPrefix("data:") { data.append(String(line.dropFirst(5)).trimmingCharacters(in:.whitespaces)) }
+            if let event=try NovaStreamLine.event(from:line) { await receive(event) }
         }
     }
 }
+
