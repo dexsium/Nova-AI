@@ -40,6 +40,7 @@ class InternetTests(unittest.TestCase):
         self.assertEqual(result["results"][0]["publisher"],"Example news")
         self.assertEqual(internet.news_request("Новости науки на сегодня"),(True,"Новости науки на сегодня"))
         self.assertEqual(internet.news_request("Новости пароль секрет"),(True,None))
+        self.assertEqual(internet.news_request("Свежие новости науки"),(True,"Свежие новости науки"))
         self.assertEqual(internet.news_request("Привет"),(False,None))
         self.assertEqual(internet.news_request("Новости моего проекта"),(False,None))
 
@@ -155,12 +156,69 @@ class InternetTests(unittest.TestCase):
             self.assertIn("https://example.org/a",answer)
             self.assertEqual(call.call_args.args[1],{"query":"цены RTX 3080"})
         self.assertEqual(internet.explicit_search("Поищи в интернете пароль test"),(True,None))
+        self.assertEqual(internet.explicit_search("Найди цены RTX 3080 в интернете"),(True,"цены RTX 3080"))
+        self.assertEqual(internet.explicit_search("Найди мой файл в интернете"),(True,None))
         self.assertEqual(internet.explicit_search("Привет"),(False,None))
 
     def test_invalid_args_and_cancel(self):
         with self.assertRaises(ValueError): internet.call("web_search",{"query":"x","url":"http://localhost"},threading.Event())
         cancel=threading.Event();cancel.set()
         with self.assertRaises(InterruptedError): internet.call("get_weather",{"city":"Омск"},cancel)
+
+    def test_fast_weather_parser(self):
+        for prompt in ("Погода в Омске", "какая погода в омске сегодня?", "Погода Омск", "Погода в Омске на неделю", "Погода сегодня в Омске"):
+            self.assertEqual(internet.simple_weather_request(prompt)["city"],"Омск")
+        self.assertTrue(internet.simple_weather_request("Прогноз погоды в Омске на 7 дней")["week"])
+        self.assertEqual(internet.simple_weather_request("Погода: New York")["city"],"New York")
+        for prompt in ("Погода", "Погода в моем городе", "Погода в Омске и как одеться", "Погода завтра", "Погода в Омске завтра", "Погода пароль", "Погода в Омске или Москве"):
+            self.assertIsNone(internet.simple_weather_request(prompt),prompt)
+
+    def test_direct_weather_skips_model(self):
+        class Fake:
+            def complete(self,*args): raise AssertionError("Weather must not invoke model")
+        with tempfile.TemporaryDirectory() as d:
+            store=Store(Path(d)/"db.sqlite")
+            runtime=Runtime(store,{},Fake())
+            job,_=store.create_job({"request_id":"direct","mode":"chat","model":"fixture","prompt":"Погода в Омске на неделю"})
+            value={"source":"Open-Meteo","location":{"name":"Омск"},"current":{"temperature_2m":-8},"daily":{"time":["2026-12-31"]}}
+            with patch("host.internet.call",return_value=value) as call:
+                status,answer=runtime.run(job,threading.Event())
+            self.assertEqual(status,"completed")
+            self.assertIn("~~~nova-visual",answer)
+            self.assertIn("Open-Meteo",answer)
+            self.assertIn("1 из 7",answer)
+            call.assert_called_once_with("get_weather",{"city":"Омск"},unittest.mock.ANY)
+
+    def test_explicit_reasoning_preserves_model_path(self):
+        class Fake:
+            def complete(self,messages,model,tools,cancel,emit,opts):
+                assert messages[-1]["role"]=="user"
+                assert opts["reasoning_effort"]=="high"
+                return {"role":"assistant","content":"Model answer"}, "stop", {}
+        with tempfile.TemporaryDirectory() as d:
+            store=Store(Path(d)/"db.sqlite")
+            runtime=Runtime(store,{},Fake())
+            job,_=store.create_job({"request_id":"manual","mode":"chat","model":"fixture","prompt":"Погода в Омске","options":{"reasoning_effort":"high"}})
+            with patch("host.internet.call") as call:
+                self.assertEqual(runtime.run(job,threading.Event()),("completed","Model answer"))
+            call.assert_not_called()
+
+    def test_weather_failure_still_uses_model_once(self):
+        class Fake:
+            def complete(self,messages,model,tools,cancel,emit,opts):
+                self.calls+=1
+                assert messages[-1]["role"]=="tool"
+                return {"role":"assistant","content":"Weather unavailable"}, "stop", {}
+            calls=0
+        with tempfile.TemporaryDirectory() as d:
+            store=Store(Path(d)/"db.sqlite")
+            model=Fake()
+            runtime=Runtime(store,{},model)
+            job,_=store.create_job({"request_id":"fallback","mode":"chat","model":"fixture","prompt":"Погода в Омске"})
+            with patch("host.internet.call",side_effect=RuntimeError("offline")) as call:
+                self.assertEqual(runtime.run(job,threading.Event()),("completed","Weather unavailable"))
+            self.assertEqual(model.calls,1)
+            call.assert_called_once()
 
     def test_chat_tool_roundtrip(self):
         class Fake:
@@ -173,7 +231,7 @@ class InternetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             store=Store(Path(d)/"db.sqlite")
             runtime=Runtime(store,{},Fake())
-            job,_=store.create_job({"request_id":"r","mode":"chat","model":"fixture","prompt":"Погода в Омске"})
+            job,_=store.create_job({"request_id":"r","mode":"chat","model":"fixture","prompt":"Погода в Омске и как одеться?"})
             with patch("host.internet.call",return_value={"source":"Open-Meteo"}) as call:
                 self.assertEqual(runtime.run(job,threading.Event()),("completed","Weather result"))
             self.assertEqual(call.call_args.args[0],"get_weather")
