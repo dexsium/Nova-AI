@@ -27,7 +27,7 @@ def save_gui_settings(settings):
 
 class App:
     def __init__(self,root):
-        self.root=root; self.process=None
+        self.root=root; self.process=None; self.tunnel=None
         root.title("Nova AI Host"); root.geometry("760x590"); root.minsize(680,490)
         f=ttk.Frame(root,padding=20); f.pack(fill="both",expand=True)
         ttk.Label(f,text="Nova AI Host",font=("Segoe UI",20,"bold")).pack(anchor="w")
@@ -143,7 +143,19 @@ class App:
         def reader():
             for line in proc.stdout:self.root.after(0,self.output,line.rstrip("\r\n"))
         threading.Thread(target=reader,daemon=True).start()
+        try:
+            from relay.tunnel import Tunnel,load_settings
+            settings=load_settings()
+            if settings:
+                if not (self.cert.get() and self.key.get()):
+                    raise ValueError("TLS certificate and key are required for relay")
+                self.tunnel=Tunnel(settings,self.bind.get(),self.port.get(),
+                                   lambda msg:self.root.after(0,self.output,msg))
+                self.tunnel.start()
+        except (OSError,ValueError,KeyError) as exc: self.output("[Relay] "+str(exc))
     def stop(self):
+        if self.tunnel:
+            self.tunnel.stop();self.tunnel=None
         if self.process and self.process.poll() is None:self.process.terminate();self.output("Host остановлен; активные задания будут отмечены прерванными при запуске.")
     def project(self):
         self.init(); path=filedialog.askdirectory()
