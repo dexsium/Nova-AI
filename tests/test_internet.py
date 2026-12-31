@@ -22,7 +22,7 @@ class InternetTests(unittest.TestCase):
         html='<a class="result__a" href="https://example.org/news">Test title</a><a class="result__snippet">Test <b>snippet</b></a>'
         with patch("host.internet._fetch",return_value=html):
             result=internet.call("web_search",{"query":"public news"},threading.Event())
-        self.assertEqual(result["results"][0],{"url":"https://example.org/news","title":"Test title","snippet":"Test snippet"})
+        self.assertEqual(result["results"][0],{"url":"https://example.org/news","title":"Test title","snippet":"Test snippet","engine":"DuckDuckGo"})
         with patch("host.internet._fetch",return_value="<html>blocked</html>"):
             with self.assertRaises(RuntimeError): internet.search("news")
 
@@ -44,6 +44,57 @@ class InternetTests(unittest.TestCase):
             result=internet.search("public news")
         self.assertEqual(result["source"],"Bing")
         self.assertEqual(result["results"][0]["title"],"News")
+
+    def test_search_combines_sources_and_dedupes(self):
+        item={"url":"https://example.org/a","title":"A","snippet":"one"}
+        other={"url":"https://example.org/b","title":"B","snippet":"two"}
+        with patch("host.internet._duckduckgo",return_value=[item]), patch("host.internet._bing",return_value=[item,other]):
+            result=internet.search("public topic")
+        self.assertEqual(result["sources"],["DuckDuckGo","Bing"])
+        self.assertEqual(len(result["results"]),2)
+        self.assertEqual(result["results"][1]["engine"],"Bing")
+
+    def test_met_weather_third_provider(self):
+        data={"properties":{"timeseries":[{"time":"2026-12-31T12:00:00Z","data":{"instant":{"details":{"air_temperature":-9,"wind_speed":2,"relative_humidity":80}},"next_1_hours":{"summary":{"symbol_code":"cloudy"}}}}]}}
+        with patch("host.internet._open_meteo",side_effect=RuntimeError("offline")), patch("host.internet._wttr_weather",side_effect=RuntimeError("offline")), patch("host.internet._public_coordinates",return_value={"name":"Omsk","latitude":55,"longitude":73.4}), patch("host.internet._json",return_value=data):
+            result=internet.weather("Omsk")
+        self.assertEqual(result["source"],"MET Norway")
+        self.assertEqual(result["current"]["temperature_2m"],-9)
+        self.assertEqual(result["current"]["wind_speed_10m"],7.2)
+        self.assertEqual(result["current"]["weather_code"],3)
+
+    def test_accuweather_primary_stops_after_success(self):
+        fixture={"source":"AccuWeather","current":{"temperature_2m":-4},"daily":{}}
+        with patch.dict("os.environ",{"NOVA_ACCUWEATHER_KEY":"fixture"}), patch("host.internet._accuweather",return_value=fixture), patch("host.internet._open_meteo") as fallback:
+            result=internet.weather("Omsk")
+        self.assertEqual(result["source"],"AccuWeather")
+        fallback.assert_not_called()
+
+    def test_weather_falls_back_to_public_search(self):
+        with patch("host.internet.weather",side_effect=RuntimeError("offline")), patch("host.internet.search",return_value={"source":"Bing","results":[{"title":"Forecast","url":"https://example.org"}]}) as search:
+            result=internet.call("get_weather",{"city":"Omsk"},threading.Event())
+        self.assertIn("error",result)
+        self.assertEqual(result["search_fallback"]["source"],"Bing")
+        search.assert_called_once_with("погода Omsk сегодня прогноз")
+
+    def test_explicit_search_before_model(self):
+        class Fake:
+            def complete(self,messages,model,tools,cancel,emit,opts):
+                assert messages[-1]["role"]=="tool"
+                assert json.loads(messages[-1]["content"])["result"]["source"]=="Bing"
+                return {"role":"assistant","content":"Found data"}, "stop", {}
+        with tempfile.TemporaryDirectory() as d:
+            store=Store(Path(d)/"db.sqlite")
+            runtime=Runtime(store,{},Fake())
+            job,_=store.create_job({"request_id":"explicit","mode":"chat","model":"fixture","prompt":"Посмотри в интернете цены RTX 3080"})
+            result={"source":"Bing","results":[{"url":"https://example.org/a","title":"A"}]}
+            with patch("host.internet.call",return_value=result) as call:
+                status,answer=runtime.run(job,threading.Event())
+            self.assertEqual(status,"completed")
+            self.assertIn("https://example.org/a",answer)
+            self.assertEqual(call.call_args.args[1],{"query":"цены RTX 3080"})
+        self.assertEqual(internet.explicit_search("Поищи в интернете пароль test"),(True,None))
+        self.assertEqual(internet.explicit_search("Привет"),(False,None))
 
     def test_invalid_args_and_cancel(self):
         with self.assertRaises(ValueError): internet.call("web_search",{"query":"x","url":"http://localhost"},threading.Event())
