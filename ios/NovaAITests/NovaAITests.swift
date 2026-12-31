@@ -14,4 +14,16 @@ final class NovaAITests: XCTestCase {
         let job=Job(id:"1",chat:"1",project:nil,mode:"chat",model:"test",prompt:"Hi",status:"completed",created:0,updated:1,result:"ok")
         XCTAssertTrue(job.terminal)
     }
+
+    func testMarkdownVisualBlocks() {
+        let marker=String(repeating:"\u{0060}",count:3)
+        let raw="# Title\n\n- Item\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n"+marker+"swift\nlet x=1\n"+marker+"\n"
+        XCTAssertEqual(NovaMarkdown.parse(raw),[.heading(1,"Title"),.bullet("•","Item",0),.table([["A","B"],["1","2"]]),.code("swift","let x=1")])
+    }
+    func testVisualSchemaValidation() throws {
+        let value=try JSONDecoder().decode(NovaVisual.self,from:Data(#"{"type":"bar","title":"Test","points":[{"label":"A","value":2}]}"#.utf8))
+        XCTAssertTrue(value.isValid)
+        let invalid=try JSONDecoder().decode(NovaVisual.self,from:Data(#"{"type":"pie","points":[{"label":"A","value":-1}]}"#.utf8))
+        XCTAssertFalse(invalid.isValid)
+    }
 }
