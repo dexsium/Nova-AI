@@ -294,7 +294,9 @@ struct ChatView: View {
                             if !job.terminal {
                                 let content = state.events.filter { $0.kind == "content" }.map { $0.text }.joined()
                                 if !content.isEmpty {
-                                    NovaMessageText(content: content).simultaneousGesture(TapGesture().onEnded { composerFocused = false })
+                                    NovaMessageText(content: content)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
                                 }
                                 if let alert = activityAlert(job) {
                                     Label(alert, systemImage: "exclamationmark.circle")
@@ -467,15 +469,16 @@ struct MessageView: View {
     private var isUser: Bool { message.role == "user" }
     var body: some View {
         if isUser {
-            HStack(alignment: .top) {
-                Spacer(minLength: 38)
+            HStack(alignment: .top, spacing: 0) {
+                Spacer(minLength: 60)
                 Text(message.content)
-                    .font(.body).lineSpacing(4).textSelection(.enabled)
+                    .font(.body).lineSpacing(4)
+                    .multilineTextAlignment(.leading).textSelection(.enabled)
                     .padding(.horizontal, 16).padding(.vertical, 12)
                     .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 20))
                     .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(NovaPalette.line) }
                     .contextMenu { Button { UIPasteboard.general.string = message.content } label: { Label("Копировать", systemImage: "doc.on.doc") } }
-            }
+            }.frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             VStack(alignment: .leading, spacing: 11) {
                 HStack(spacing: 8) { NovaMark(size: 28); Text("Nova AI").font(.subheadline.weight(.semibold)) }
