@@ -189,39 +189,26 @@ private struct NovaIconButton: View {
         .accessibilityLabel(title)
     }
 }
-private struct NovaActivity: View {
+private struct NovaThinking: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let title: String
-    let detail: String
-    let active: Bool
     var body: some View {
-        HStack(spacing: 12) {
-            NovaMark(size: 36)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.subheadline.weight(.semibold))
-                Text(detail).font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 4)
-            if active {
-                TimelineView(.animation(minimumInterval: 0.18, paused: reduceMotion)) { context in
-                    let step = Int(context.date.timeIntervalSinceReferenceDate * 5) % 3
-                    HStack(spacing: 4) {
-                        ForEach(0..<3) { index in
-                            Circle().fill(NovaPalette.accent)
-                                .frame(width: 6, height: 6)
-                                .opacity(reduceMotion || step == index ? 1 : 0.25)
-                                .scaleEffect(reduceMotion || step == index ? 1 : 0.78)
-                        }
-                    }
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: step)
-                    .accessibilityHidden(true)
-                }
-            }
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            let progress = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.8) / 1.8
+            let center = -0.5 + progress * 2.0
+            Text("Думаю")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: reduceMotion ? [Color.secondary, Color.secondary] :
+                            [Color.secondary, Color.primary.opacity(0.90), Color.secondary],
+                        startPoint: UnitPoint(x: center - 0.40, y: 0.5),
+                        endPoint: UnitPoint(x: center + 0.40, y: 0.5)
+                    )
+                )
+                .padding(.vertical, 4)
         }
-        .padding(12)
-        .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 16))
-        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(NovaPalette.line) }
-        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Думаю")
+        .accessibilityIdentifier("nova.thinking")
     }
 }
 struct ChatView: View {
@@ -302,16 +289,21 @@ struct ChatView: View {
                         ForEach(state.messages) { message in
                             MessageView(message: message).simultaneousGesture(TapGesture().onEnded { composerFocused = false })
                         }
-                        if state.busy && !running { NovaActivity(title: "Отправляю запрос…", detail: "Ожидаю подтверждения от Host", active: true) }
+                        if state.busy && !running { NovaThinking() }
                         if let job = state.activeJob {
                             if !job.terminal {
-                                NovaActivity(title: activityTitle(job), detail: activityDetail(job), active: state.connected && liveStatus(job) != "waiting" && !state.approvals.contains(where: { $0.job == job.id }) && state.events.last?.kind != "error")
                                 let content = state.events.filter { $0.kind == "content" }.map { $0.text }.joined()
                                 if !content.isEmpty {
                                     NovaMessageText(content: content).simultaneousGesture(TapGesture().onEnded { composerFocused = false })
                                 }
+                                if let alert = activityAlert(job) {
+                                    Label(alert, systemImage: "exclamationmark.circle")
+                                        .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                                } else if showThinking(job, content: content) {
+                                    NovaThinking()
+                                }
                             }
-                            if state.events.contains(where: { $0.kind != "content" }) {
+                            if (job.project != nil || job.status == "failed" || job.status == "needs_review") && state.events.contains(where: { $0.kind != "content" && $0.kind != "reasoning_content" }) {
                                 DisclosureGroup {
                                     AgentLog(events: state.events, showContent: false)
                                 } label: {
@@ -321,8 +313,8 @@ struct ChatView: View {
                                 .padding(14).background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 16))
                                 .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(NovaPalette.line) }
                             }
-                            if job.terminal {
-                                Label(statusTitle(job.status), systemImage: job.status == "completed" ? "checkmark.circle" : "info.circle")
+                            if job.terminal && job.status != "completed" {
+                                Label(statusTitle(job.status), systemImage: "info.circle")
                                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                             }
                         }
@@ -352,32 +344,18 @@ struct ChatView: View {
     private func liveStatus(_ job: Job) -> String {
         state.events.last(where: { $0.kind == "status" })?.payload["status"]?.string ?? job.status
     }
-    private func activityTitle(_ job: Job) -> String {
-        if !state.connected { return "Связь прервана" }
-        if liveStatus(job) == "waiting" || state.approvals.contains(where: { $0.job == job.id }) { return "Ожидаю разрешения" }
-        if liveStatus(job) == "queued" { return "В очереди" }
-        guard let last = state.events.last else { return "Ожидаю модель…" }
-        switch last.kind {
-        case "reasoning_content": return "Думаю…"
-        case "content": return "Пишу ответ…"
-        case "tool_start":
-            switch last.payload["name"]?.string { case "web_search": return "Ищу в интернете…"; case "get_weather": return "Проверяю погоду…"; default: return "Выполняю инструмент…" }
-        case "tool_result": return "Обрабатываю результат…"
-        case "plan": return "Составляю план…"
-        case "approval": return "Ожидаю разрешения"
-        case "summary": return "Подвожу итог…"
-        case "status": return liveStatus(job) == "running" ? "Ожидаю модель…" : statusTitle(liveStatus(job))
-        case "error": return "Host сообщил об ошибке"
-        default: return "Задача выполняется…"
+    private func activityAlert(_ job: Job) -> String? {
+        if !state.connected { return "Восстанавливаю соединение" }
+        if liveStatus(job) == "waiting" || state.approvals.contains(where: { $0.job == job.id }) {
+            return "Ожидаю разрешения"
         }
+        if state.events.last?.kind == "error" { return "Не удалось выполнить запрос" }
+        return nil
     }
-    private func activityDetail(_ job: Job) -> String {
-        if !state.connected { return "Пытаюсь восстановить соединение с Host" }
-        if liveStatus(job) == "waiting" || state.approvals.contains(where: { $0.job == job.id }) { return "Проверьте запрос на подтверждение ниже" }
-        if let event = state.events.last {
-            return "Последнее событие: " + Date(timeIntervalSince1970: event.created).formatted(date: .omitted, time: .standard)
-        }
-        return "Запрос принят Host"
+    private func showThinking(_ job: Job, content: String) -> Bool {
+        guard !["completed", "failed", "cancelled", "interrupted", "needs_review", "length"].contains(liveStatus(job)) else { return false }
+        let last = state.events.last(where: { ["content", "reasoning_content", "tool_start", "tool_result", "plan"].contains($0.kind) })
+        return content.isEmpty || last?.kind != "content"
     }
     private var welcome: some View {
         VStack(spacing: 17) {
