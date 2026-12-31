@@ -35,6 +35,7 @@ struct RootView:View {
                         ComputerView().tabItem {Label("Компьютер",systemImage:"desktopcomputer")}.tag(3)
                         SettingsView().tabItem {Label("Настройки",systemImage:"gearshape")}.tag(4)
                     }.tint(NovaPalette.accent)
+                    .onChange(of: state.project) { _, project in if project != nil { selection = 0; historyRevision += 1 } }
                     .accessibilityHidden(historyOpen)
                     if historyOpen {
                         Color.black.opacity(0.46).ignoresSafeArea()
@@ -205,13 +206,10 @@ struct ChatView: View {
     let historyRevision: Int
     @State private var importer = false
     @State private var modelPicker = false
-    @State private var greeting = NovaGreeting.next()
     @FocusState private var composerFocused: Bool
-    private struct Mode: Identifiable { let id: String; let title: String; let icon: String; init(_ id: String, _ title: String, _ icon: String) { self.id = id; self.title = title; self.icon = icon } }
-    private let modes = [Mode("chat", "Чат", "bubble"), Mode("code", "Код", "chevron.left.forwardslash.chevron.right"), Mode("analysis", "Анализ", "chart.bar.xaxis"), Mode("audit", "Аудит", "checkmark.shield"), Mode("plan", "План", "list.bullet")]
     private var running: Bool { state.activeJob.map { !$0.terminal } ?? false }
     private var canSend: Bool {
-        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.busy && state.connected && !state.model.isEmpty && (state.mode == "chat" || state.project != nil)
+        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.busy && state.connected && !state.model.isEmpty
     }
     private var connection: String {
         state.connected ? "Подключен" : "Нет соединения"
@@ -230,38 +228,35 @@ struct ChatView: View {
             .fileImporter(isPresented: $importer, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result { for url in urls { state.addFile(url) } }
             }
-            .onAppear { if state.messages.isEmpty { greeting = NovaGreeting.next(excluding: greeting) } }
             .onDisappear { composerFocused = false }
             .onChange(of: state.activeChat) { _, _ in composerFocused = false }
             .onChange(of: historyRevision) { _, _ in
                 composerFocused = false
                 prompt = ""
-                greeting = NovaGreeting.next(excluding: greeting)
             }
         }
     }
     private func startNewChat() {
         composerFocused = false
         prompt = ""
-        greeting = NovaGreeting.next(excluding: greeting)
         state.newChat()
     }
     private var header: some View {
-        HStack(spacing: 10) {
-            NovaIconButton(icon: "sidebar.left", title: "История чатов") {
-                composerFocused = false
-                history = true
-            }
-            VStack(alignment: .leading, spacing: 4) {
+        ZStack {
+            VStack(spacing: 4) {
                 Text("Nova AI").font(.system(size: 20, weight: .semibold))
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     Circle().fill(state.connected ? Color.green : Color.orange).frame(width: 7, height: 7)
-                    Text(connection).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    Text(connection).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
-            Spacer(minLength: 4)
-            NovaIconButton(icon: "square.and.pencil", title: "Новый чат") {
-                startNewChat()
+            HStack {
+                NovaIconButton(icon: "sidebar.left", title: "История чатов") {
+                    composerFocused = false
+                    history = true
+                }
+                Spacer()
+                NovaIconButton(icon: "square.and.pencil", title: "Новый чат") { startNewChat() }
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
@@ -355,28 +350,37 @@ struct ChatView: View {
         return "Запрос принят Host"
     }
     private var welcome: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(greeting)
-                .font(.title3.weight(.medium))
-                .fixedSize(horizontal: false, vertical: true).onTapGesture { composerFocused = false }
-            VStack(spacing: 8) {
+        VStack(spacing: 22) {
+            Image(systemName: "sparkle")
+                .font(.system(size: 50, weight: .semibold))
+                .foregroundStyle(LinearGradient(colors: [.white, NovaPalette.accent, NovaPalette.accent.opacity(0.75)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .shadow(color: NovaPalette.accent.opacity(0.35), radius: 16)
+                .accessibilityHidden(true)
+            Text("Чем могу помочь?")
+                .font(.title2.weight(.semibold))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                 suggestion("Написать код", icon: "chevron.left.forwardslash.chevron.right", draft: "Помоги написать код: ")
-                suggestion("Разобраться в задаче", icon: "lightbulb", draft: "Помоги разобраться в задаче: ")
-            }.padding(.top, 8)
-        }.frame(maxWidth: .infinity, alignment: .leading)
+                suggestion("Решить задачу", icon: "lightbulb", draft: "Помоги решить задачу: ")
+                suggestion("Создать изображение", icon: "photo", draft: "Создай изображение: ")
+                suggestion("Найти информацию", icon: "magnifyingglass", draft: "Найди информацию: ")
+            }.padding(.top, 6)
+        }.frame(maxWidth: .infinity)
     }
     private func suggestion(_ title: String, icon: String, draft: String) -> some View {
         Button {
             prompt = draft
-            composerFocused = false
+            composerFocused = true
         } label: {
-            HStack(spacing: 12) {
-                Image(systemName: icon).foregroundStyle(NovaPalette.accent).frame(width: 24)
-                Text(title).font(.subheadline.weight(.medium))
-                Spacer()
-                Image(systemName: "arrow.up.left").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            HStack(spacing: 10) {
+                Image(systemName: icon).font(.system(size: 22, weight: .medium)).foregroundStyle(NovaPalette.accent).frame(width: 25)
+                Text(title).font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
             }
-            .padding(14).background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 16))
+            .padding(.horizontal, 12).padding(.vertical, 10).frame(minHeight: 65)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 16))
             .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(NovaPalette.line) }
         }.buttonStyle(.plain)
     }
@@ -386,44 +390,24 @@ struct ChatView: View {
             modelPicker = true
         } label: {
             HStack(spacing: 7) {
-                Image(systemName: "brain")
-                    .foregroundStyle(NovaPalette.accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(ReasoningLevel.title(state.reasoningEffort)).font(.caption.weight(.semibold))
-                    Text(state.model.isEmpty ? "Выбрать модель" : state.model)
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                }
-                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                Text(ReasoningLevel.title(state.reasoningEffort)).font(.subheadline.weight(.semibold))
+                Image(systemName: "chevron.down").font(.caption.weight(.semibold))
             }
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(NovaPalette.canvas, in: RoundedRectangle(cornerRadius: 13))
+            .foregroundStyle(NovaPalette.accent)
+            .padding(.horizontal, 10).frame(minHeight: 44)
         }.buttonStyle(.plain)
-        .accessibilityLabel("Модель и уровень рассуждения")
-    }
-    private var modeMenu: some View {
-        Menu {
-            Section("Инструменты проекта") {
-                ForEach(modes) { item in
-                    Button { state.mode = item.id; if item.id == "chat" { state.project = nil } } label: {
-                        Label(item.id == "chat" ? "Без проекта" : item.title, systemImage: state.mode == item.id ? "checkmark" : item.icon)
-                    }
-                }
-            }
-        } label: {
-            Image(systemName: state.mode == "chat" ? "slider.horizontal.3" : (modes.first(where: { $0.id == state.mode })?.icon ?? "folder"))
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(state.mode == "chat" ? Color.primary : NovaPalette.accent)
-                .frame(width: 38, height: 44)
-        }.accessibilityLabel("Инструменты проекта")
+        .accessibilityLabel("Модель и уровень рассуждения: " + ReasoningLevel.title(state.reasoningEffort))
     }
     private var composer: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if state.mode != "chat" {
-                Picker((modes.first(where: { $0.id == state.mode })?.title ?? "Проект") + " · проект", selection: $state.project) {
-                    Text("Выберите проект").tag(String?.none)
-                    ForEach(state.projects) { Text($0.name).tag(Optional($0.id)) }
-                }.pickerStyle(.menu).font(.subheadline)
-                .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
+            if let selected = state.projects.first(where: { $0.id == state.project }) {
+                HStack(spacing: 8) {
+                    Label(selected.name, systemImage: "folder").font(.caption.weight(.medium)).lineLimit(1)
+                    Spacer()
+                    Button { state.project = nil } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }.buttonStyle(.plain).accessibilityLabel("Отключить проект")
+                }.padding(.horizontal, 5)
             }
             if !state.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -448,7 +432,7 @@ struct ChatView: View {
                     composerFocused = false
                     importer = true
                 }
-                modeMenu
+                Rectangle().fill(NovaPalette.line).frame(width: 1, height: 23)
                 modelMenu.layoutPriority(-1)
                 Spacer(minLength: 0)
                 if composerFocused {
@@ -469,9 +453,9 @@ struct ChatView: View {
                 } label: {
                     Image(systemName: running ? "stop.fill" : "arrow.up")
                         .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(Color(uiColor: .systemBackground))
-                        .frame(width: 42, height: 42)
-                        .background(Color.primary.opacity(running || canSend ? 1 : 0.22), in: Circle())
+                        .foregroundStyle(NovaPalette.canvas)
+                        .frame(width: 44, height: 44)
+                        .background(NovaPalette.accent.opacity(running || canSend ? 1 : 0.65), in: Circle())
                 }.buttonStyle(.plain)
                 .disabled(!running && !canSend)
                 .accessibilityLabel(running ? "Остановить" : "Отправить")
@@ -513,22 +497,6 @@ struct MessageView: View {
                 }.font(.system(size: 15)).foregroundStyle(.secondary).buttonStyle(.plain)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
-    }
-}
-private enum NovaGreeting {
-    static let lines = [
-        "Большие идеи начинаются с простого вопроса.",
-        "Что сегодня стоит узнать?",
-        "Любопытство — начало любого открытия.",
-        "Давай разберёмся в том, что важно.",
-        "Хорошая идея ждёт своего вопроса.",
-        "Маленький шаг может изменить многое.",
-        "От вопроса до решения — один разговор.",
-        "Сегодня отличный день, чтобы создать что-то новое.",
-        "Сложное становится проще, когда делишь его на части."
-    ]
-    static func next(excluding previous: String? = nil) -> String {
-        lines.filter { $0 != previous }.randomElement() ?? lines[0]
     }
 }
 private enum ReasoningLevel: String, CaseIterable, Identifiable {
@@ -776,7 +744,7 @@ struct ProjectDetail:View {
     let project:Project
     @State private var files:[String]=[]
     @State private var query=""
-    var body:some View{List{Section{Button("Выбрать для программирования"){state.project=project.id;state.mode="code"}};Section("Файлы"){ForEach(files.filter{query.isEmpty || $0.localizedCaseInsensitiveContains(query)},id:\.self){path in NavigationLink(path){FileView(project:project.id,path:path)}}}}.scrollDismissesKeyboard(.immediately).navigationTitle(project.name).searchable(text:$query).task{do{files=try await state.files(project.id)}catch{state.error=error.localizedDescription}}}
+    var body:some View{List{Section{Button("Открыть чат проекта"){state.newChat();state.project=project.id}};Section("Файлы"){ForEach(files.filter{query.isEmpty || $0.localizedCaseInsensitiveContains(query)},id:\.self){path in NavigationLink(path){FileView(project:project.id,path:path)}}}}.scrollDismissesKeyboard(.immediately).navigationTitle(project.name).searchable(text:$query).task{do{files=try await state.files(project.id)}catch{state.error=error.localizedDescription}}}
 }
 struct FileView:View {
     @EnvironmentObject var state:NovaState
