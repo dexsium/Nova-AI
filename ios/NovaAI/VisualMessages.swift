@@ -1,0 +1,383 @@
+import SwiftUI
+import Charts
+
+// Only known native components are rendered. No HTML, JavaScript or remote images.
+enum NovaBlock: Equatable {
+    case paragraph(String), heading(Int,String), quote(String), bullet(String,String,Int)
+    case rule, code(String,String), table([[String]]), visual(String), image(String,String)
+}
+enum NovaMarkdown {
+    static func parse(_ raw: String) -> [NovaBlock] {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var blocks: [NovaBlock] = [], paragraph: [String] = []
+        var i = 0
+        func flush() {
+            if !paragraph.isEmpty { blocks.append(.paragraph(paragraph.joined(separator: "\n"))); paragraph = [] }
+        }
+        while i < lines.count {
+            let line = lines[i], trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { flush(); i += 1; continue }
+            if trimmed.hasPrefix("~~~") || trimmed.hasPrefix(fence) {
+                flush()
+                let marker = String(trimmed.prefix(3))
+                let language = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                i += 1; var body: [String] = []
+                while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix(marker) {
+                    body.append(lines[i]); i += 1
+                }
+                let complete = i < lines.count
+                if complete { i += 1 }
+                let text = body.joined(separator: "\n")
+                if language == "nova-visual" && complete { blocks.append(.visual(text)) }
+                else if language != "nova-visual" || complete { blocks.append(.code(language,text)) }
+                else { blocks.append(.paragraph("Подготавливаю визуальный блок…")) }
+                continue
+            }
+            if i+1 < lines.count, trimmed.contains("|"), separator(lines[i+1]) {
+                let header = cells(trimmed)
+                if !header.isEmpty && header.count <= 20 {
+                    flush(); var rows = [header]; i += 2
+                    while i < lines.count && lines[i].contains("|") && !lines[i].trimmingCharacters(in: .whitespaces).isEmpty {
+                        let row = cells(lines[i])
+                        if row.count != header.count { break }
+                        rows.append(row); i += 1
+                    }
+                    blocks.append(.table(rows)); continue
+                }
+            }
+            if trimmed.hasPrefix("!["), trimmed.hasSuffix(")"), let split = trimmed.range(of: "](") {
+                let alt = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<split.lowerBound])
+                let url = String(trimmed[split.upperBound...].dropLast())
+                if let parsed = URL(string: url), parsed.scheme?.lowercased() == "https", parsed.host != nil, parsed.user == nil, parsed.password == nil {
+                    flush(); blocks.append(.image(alt,url)); i += 1; continue
+                }
+            }
+            let hashes = trimmed.prefix { $0 == "#" }.count
+            if (1...6).contains(hashes), trimmed.dropFirst(hashes).first == " " {
+                flush(); blocks.append(.heading(hashes,String(trimmed.dropFirst(hashes)).trimmingCharacters(in: .whitespaces))); i += 1; continue
+            }
+            let compact = trimmed.filter { !$0.isWhitespace }
+            if compact.count >= 3 && (compact.allSatisfy { $0 == "-" } || compact.allSatisfy { $0 == "*" } || compact.allSatisfy { $0 == "_" }) {
+                flush(); blocks.append(.rule); i += 1; continue
+            }
+            if trimmed.hasPrefix(">") {
+                flush(); blocks.append(.quote(String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces))); i += 1; continue
+            }
+            if let range = trimmed.range(of: #"^(?:[-+*]|\d+[.)])\s+"#, options: .regularExpression) {
+                flush()
+                let rawMarker = String(trimmed[range]).trimmingCharacters(in: .whitespaces)
+                var content = String(trimmed[range.upperBound...]), marker = rawMarker.first?.isNumber == true ? rawMarker : "•"
+                if content.hasPrefix("[ ] ") { marker = "☐"; content = String(content.dropFirst(4)) }
+                else if content.lowercased().hasPrefix("[x] ") { marker = "☑"; content = String(content.dropFirst(4)) }
+                let depth = min(3, max(0,(line.count - trimmed.count)/2))
+                blocks.append(.bullet(marker,content,depth)); i += 1; continue
+            }
+            paragraph.append(line); i += 1
+        }
+        flush(); return blocks
+    }
+    private static let fence = String(repeating: "\u{0060}", count: 3)
+    static func cells(_ line: String) -> [String] {
+        var line = line.trimmingCharacters(in: .whitespaces)
+        if line.hasPrefix("|") { line.removeFirst() }
+        if line.hasSuffix("|") && !line.hasSuffix("\\|") { line.removeLast() }
+        let sentinel = "\u{E000}"
+        return line.replacingOccurrences(of: "\\|", with: sentinel)
+            .components(separatedBy: "|").map { $0.replacingOccurrences(of: sentinel, with: "|").trimmingCharacters(in: .whitespaces) }
+    }
+    static func separator(_ line: String) -> Bool {
+        guard line.contains("|") else { return false }
+        let parts = cells(line)
+        return !parts.isEmpty && parts.allSatisfy { $0.range(of: #"^:?-{3,}:?$"#,options: .regularExpression) != nil }
+    }
+}
+private func novaInline(_ raw: String) -> Text {
+    if var rich = try? AttributedString(markdown: raw, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+        // Remove non-web links (including custom app schemes and local files).
+        let unsafe = rich.runs.compactMap { run -> Range<AttributedString.Index>? in
+            guard let url = run.link, !["https","http"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+            return run.range
+        }
+        for range in unsafe { rich[range].link = nil }
+        return Text(rich)
+    }
+    return Text(raw)
+}
+private struct NovaPanel: ViewModifier {
+    func body(content: Content) -> some View {
+        content.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 19))
+            .overlay { RoundedRectangle(cornerRadius: 19).strokeBorder(NovaPalette.line).allowsHitTesting(false) }
+    }
+}
+struct NovaRenderedMessage: View {
+    let content: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(Array(NovaMarkdown.parse(content).enumerated()), id: \.offset) { _, block in
+                render(block)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+    @ViewBuilder private func render(_ block: NovaBlock) -> some View {
+        switch block {
+        case .paragraph(let value):
+            novaInline(value).font(.body).lineSpacing(5).textSelection(.enabled)
+        case .heading(let level, let value):
+            novaInline(value).font(level == 1 ? .title2.weight(.bold) : level == 2 ? .title3.weight(.semibold) : .headline)
+                .padding(.top, 4).textSelection(.enabled)
+        case .quote(let value):
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 2).fill(NovaPalette.accent).frame(width: 3)
+                novaInline(value).foregroundStyle(.secondary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }.fixedSize(horizontal: false, vertical: true).padding(10).background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 9))
+        case .bullet(let marker, let value, let depth):
+            HStack(alignment: .firstTextBaseline, spacing: 9) {
+                Text(marker).font(.body.weight(.medium)).foregroundStyle(.secondary).frame(minWidth: 18, alignment: .trailing)
+                novaInline(value).font(.body).lineSpacing(4).textSelection(.enabled)
+            }.padding(.leading, CGFloat(depth)*12)
+        case .rule: Divider()
+        case .code(let language, let value): NovaCodePanel(language: language, code: value)
+        case .table(let rows): NovaTablePanel(rows: rows)
+        case .image(let alt, let url): NovaImagePanel(alt: alt, url: url)
+        case .visual(let json):
+            if let data = json.data(using: .utf8), data.count <= 100_000, let visual = try? JSONDecoder().decode(NovaVisual.self, from: data), visual.isValid {
+                NovaVisualPanel(visual: visual)
+            } else {
+                NovaCodePanel(language: "JSON", code: json)
+            }
+        }
+    }
+}
+private struct NovaCodePanel: View {
+    let language: String
+    let code: String
+    @State private var copied = false
+    private var highlighted: AttributedString {
+        var result = AttributedString(code)
+        // Bounded lexical highlighting; plain monospaced text for larger snippets.
+        guard code.utf16.count < 16000, let regex = try? NSRegularExpression(pattern: #"\b(?:func|let|var|class|struct|enum|import|return|if|else|for|while|def|from|const|async|await|try|catch|public|private|true|false|null|None)\b|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"#) else { return result }
+        for match in regex.matches(in: code, range: NSRange(code.startIndex..., in: code)) {
+            if let range = Range(match.range, in: code), let start = AttributedString.Index(range.lowerBound, within: result), let end = AttributedString.Index(range.upperBound, within: result) {
+                result[start..<end].foregroundColor = NovaPalette.accent
+            }
+        }
+        return result
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(language.isEmpty ? "Код" : language.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = code; copied = true
+                } label: { Label(copied ? "Скопировано" : "Копировать", systemImage: copied ? "checkmark" : "doc.on.doc").font(.caption.weight(.medium)) }
+                .buttonStyle(.plain)
+            }.padding(12)
+            Divider()
+            ScrollView(.horizontal) {
+                Text(highlighted).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                    .padding(12).fixedSize(horizontal: true, vertical: false)
+            }
+        }.background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 15))
+            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(NovaPalette.line).allowsHitTesting(false) }
+    }
+}
+private struct NovaTablePanel: View {
+    let rows: [[String]]
+    private var widths: [CGFloat] {
+        guard let first = rows.first else { return [] }
+        return first.indices.map { index in
+            let length = rows.prefix(100).map { $0.indices.contains(index) ? $0[index].count : 0 }.max() ?? 0
+            return CGFloat(min(230,max(82,length*7+18)))
+        }
+    }
+    var body: some View {
+        ScrollView(.horizontal) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(Array(row.enumerated()), id: \.offset) { col, value in
+                            novaInline(value).font(rowIndex == 0 ? .subheadline.weight(.semibold) : .subheadline)
+                                .frame(width: widths.indices.contains(col) ? widths[col] : 100, alignment: .leading)
+                                .padding(.vertical, 11).padding(.horizontal, 8).textSelection(.enabled)
+                        }
+                    }.background(rowIndex == 0 ? NovaPalette.accent.opacity(0.10) : (rowIndex.isMultiple(of: 2) ? NovaPalette.line.opacity(0.3) : Color.clear))
+                    if rowIndex < rows.count-1 { Divider() }
+                }
+            }
+        }.background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 14))
+            .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(NovaPalette.line).allowsHitTesting(false) }
+    }
+}
+struct NovaVisual: Decodable {
+    struct Item: Decodable { let title: String; let value: String?; let subtitle: String?; let url: String? }
+    struct Point: Decodable { let label: String; let value: Double; let series: String? }
+    struct Day: Decodable { let day: String; let high: Double?; let low: Double?; let code: Int? }
+    let type: String
+    let title: String?
+    let subtitle: String?
+    let unit: String?
+    let items: [Item]?
+    let points: [Point]?
+    let temperature: Double?
+    let feelsLike: Double?
+    let weatherCode: Int?
+    let humidity: Double?
+    let wind: Double?
+    let days: [Day]?
+    let source: String?
+    var isValid: Bool {
+        switch type {
+        case "weather": return temperature?.isFinite == true && (days?.count ?? 0) <= 14
+        case "line","bar","pie": return !(points ?? []).isEmpty && (points?.count ?? 0) <= 100 && (points ?? []).allSatisfy { $0.value.isFinite && (type != "pie" || $0.value >= 0) } && (type != "pie" || (points ?? []).contains { $0.value > 0 })
+        case "metrics","cards","products","timeline","callout": return !(items ?? []).isEmpty && (items?.count ?? 0) <= 30
+        default: return false
+        }
+    }
+}
+private struct NovaVisualPanel: View {
+    let visual: NovaVisual
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let title = visual.title { Text(title).font(.headline) }
+            if let subtitle = visual.subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
+            switch visual.type {
+            case "weather": weather
+            case "bar","line","pie": plot
+            default: itemList
+            }
+            if let source = visual.source { Text(source).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled) }
+        }.modifier(NovaPanel())
+    }
+    private func number(_ value: Double?, unit: String = "") -> String {
+        guard let value, value.isFinite else { return "—" }
+        return value.formatted(.number.precision(.fractionLength(0...1))) + unit
+    }
+    private func weatherIcon(_ code: Int?) -> String {
+        switch code ?? -1 {
+        case 0: "sun.max.fill"
+        case 1...2: "cloud.sun.fill"
+        case 3: "cloud.fill"
+        case 45,48: "cloud.fog.fill"
+        case 51...69,80...82: "cloud.rain.fill"
+        case 71...79,85...86: "cloud.snow.fill"
+        case 95...99: "cloud.bolt.rain.fill"
+        default: "cloud"
+        }
+    }
+    private var weather: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 16) {
+                Image(systemName: weatherIcon(visual.weatherCode)).font(.system(size: 44)).symbolRenderingMode(.multicolor)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(number(visual.temperature, unit: "°")).font(.system(size: 48, weight: .light)).monospacedDigit()
+                    Text("Ощущается как " + number(visual.feelsLike, unit: "°")).font(.subheadline).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            HStack {
+                Label(number(visual.humidity, unit: "%"), systemImage: "humidity")
+                Spacer()
+                Label(number(visual.wind, unit: " км/ч"), systemImage: "wind")
+            }.font(.subheadline).foregroundStyle(.secondary)
+            if let days = visual.days, !days.isEmpty {
+                Divider()
+                ForEach(Array(days.enumerated()), id: \.offset) { _, day in
+                    HStack(spacing: 10) {
+                        Text(day.day).font(.caption.weight(.medium)).frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: weatherIcon(day.code)).symbolRenderingMode(.multicolor).frame(width: 26)
+                        Text(number(day.low, unit: "°")).foregroundStyle(.secondary).frame(width: 48, alignment: .trailing)
+                        weatherRange(day, days: days)
+                        Text(number(day.high, unit: "°")).frame(width: 48,alignment: .trailing)
+                    }.font(.subheadline).monospacedDigit()
+                }
+            }
+        }
+    }
+    private func weatherRange(_ day: NovaVisual.Day, days: [NovaVisual.Day]) -> some View {
+        let minValue = days.compactMap(\.low).min() ?? 0
+        let maxValue = days.compactMap(\.high).max() ?? minValue
+        let spread = max(1,maxValue-minValue)
+        let start = min(1,max(0,((day.low ?? minValue)-minValue)/spread))
+        let end = min(1,max(start,((day.high ?? maxValue)-minValue)/spread))
+        return GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(NovaPalette.line)
+                Capsule().fill(NovaPalette.accent).frame(width: max(2,geo.size.width*CGFloat(end-start))).offset(x:geo.size.width*CGFloat(start))
+            }
+        }.frame(width: 44,height: 5)
+    }
+    private var plot: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let unit = visual.unit { Text(unit).font(.caption).foregroundStyle(.secondary) }
+            Chart {
+                ForEach(Array((visual.points ?? []).enumerated()), id: \.offset) { _, point in
+                    if visual.type == "pie" {
+                        SectorMark(angle: .value("Значение",point.value),innerRadius: .ratio(0.58),angularInset: 2)
+                            .foregroundStyle(by: .value("Категория",point.label))
+                    } else if visual.type == "bar" {
+                        BarMark(x: .value("Категория",point.label),y: .value("Значение",point.value))
+                            .foregroundStyle(by: .value("Серия",point.series ?? "Данные"))
+                    } else {
+                        LineMark(x: .value("Категория",point.label),y: .value("Значение",point.value))
+                            .foregroundStyle(by: .value("Серия",point.series ?? "Данные"))
+                        PointMark(x: .value("Категория",point.label),y: .value("Значение",point.value))
+                            .foregroundStyle(by: .value("Серия",point.series ?? "Данные"))
+                    }
+                }
+            }.frame(height: 210)
+            if let points = visual.points {
+                DisclosureGroup("Значения") {
+                    ForEach(Array(points.enumerated()), id: \.offset) { _, point in
+                        HStack { Text(point.label + (point.series.map { " · " + $0 } ?? "")); Spacer(); Text(number(point.value, unit: visual.unit.map { " " + $0 } ?? "")).monospacedDigit() }.font(.caption)
+                    }
+                }.font(.caption)
+            }
+        }
+    }
+    private var itemList: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array((visual.items ?? []).enumerated()), id: \.offset) { index, item in
+                if index > 0 { Divider() }
+                HStack(alignment: .top, spacing: 10) {
+                    if visual.type == "timeline" { Image(systemName: "circle.fill").font(.caption).foregroundStyle(NovaPalette.accent).padding(.top,4) }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.title).font(.subheadline.weight(.medium))
+                        if let subtitle = item.subtitle { novaInline(subtitle).font(.caption).foregroundStyle(.secondary) }
+                        if let urlString = item.url, let url = URL(string: urlString), ["http","https"].contains(url.scheme?.lowercased() ?? "") {
+                            Link(destination: url) { Label("Открыть источник", systemImage: "arrow.up.right").font(.caption.weight(.medium)) }
+                        }
+                    }
+                    Spacer(minLength: 5)
+                    if let value = item.value { Text(value).font(.subheadline.weight(.semibold)).multilineTextAlignment(.trailing) }
+                }
+            }
+        }.textSelection(.enabled)
+    }
+}
+
+private struct NovaImagePanel: View {
+    let alt: String
+    let url: String
+    @State private var show = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !alt.isEmpty { Text(alt).font(.subheadline.weight(.medium)) }
+            if let address = URL(string: url) {
+                if show {
+                    AsyncImage(url: address) { phase in
+                        switch phase {
+                        case .success(let image): image.resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 12))
+                        case .failure: Label("Не удалось загрузить изображение",systemImage: "photo").foregroundStyle(.secondary)
+                        default: ProgressView().frame(maxWidth: .infinity,minHeight: 100)
+                        }
+                    }.frame(maxHeight: 320)
+                } else {
+                    Button { show = true } label: { Label("Показать изображение",systemImage: "photo") }.buttonStyle(.bordered)
+                }
+                Link(address.host ?? "Источник", destination: address).font(.caption)
+            }
+        }.modifier(NovaPanel())
+    }
+}
