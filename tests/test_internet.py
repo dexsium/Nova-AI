@@ -21,10 +21,47 @@ class InternetTests(unittest.TestCase):
     def test_search(self):
         html='<a class="result__a" href="https://example.org/news">Test title</a><a class="result__snippet">Test <b>snippet</b></a>'
         with patch("host.internet._fetch",return_value=html):
-            result=internet.call("web_search",{"query":"public news"},threading.Event())
+            result=internet.call("web_search",{"query":"public topic"},threading.Event())
         self.assertEqual(result["results"][0],{"url":"https://example.org/news","title":"Test title","snippet":"Test snippet","engine":"DuckDuckGo"})
         with patch("host.internet._fetch",return_value="<html>blocked</html>"):
-            with self.assertRaises(RuntimeError): internet.search("news")
+            with self.assertRaises(RuntimeError): internet.search("topic")
+
+    def test_news_fallback_dated(self):
+        rss='<rss><channel><item><title>Новость</title><link>https://news.google.com/rss/articles/example</link><description>Summary</description><source>Example news</source><pubDate>Thu, 31 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>'
+        def fetch(base,params,*args,**kwargs):
+            if "news.google.com" in base:
+                self.assertIn("when:1d",params["q"])
+                return rss
+            raise RuntimeError("offline")
+        with patch.dict("os.environ",{},clear=True),patch("host.internet._fetch",side_effect=fetch):
+            result=internet.search("Новости науки на сегодня")
+        self.assertEqual(result["source"],"Google News")
+        self.assertEqual(result["results"][0]["published_at"],"2026-12-31T10:00:00+00:00")
+        self.assertEqual(result["results"][0]["publisher"],"Example news")
+        self.assertEqual(internet.news_request("Новости науки на сегодня"),(True,"Новости науки на сегодня"))
+        self.assertEqual(internet.news_request("Новости пароль секрет"),(True,None))
+        self.assertEqual(internet.news_request("Привет"),(False,None))
+        self.assertEqual(internet.news_request("Новости моего проекта"),(False,None))
+
+    def test_gdelt_index_time_not_publication(self):
+        data={"articles":[{"url":"https://example.org/article","title":"Headline","domain":"example.org","seendate":"20261231T100000Z"}]}
+        with patch("host.internet._fetch",return_value=json.dumps(data)):
+            rows=internet._gdelt_news("science news today")
+        self.assertEqual(rows[0]["indexed_at"],"2026-12-31T10:00:00+00:00")
+        self.assertNotIn("published_at",rows[0])
+
+    def test_auto_news_before_model(self):
+        class Fake:
+            def complete(self,messages,model,tools,cancel,emit,opts):
+                assert messages[-1]["role"]=="tool"
+                return {"role":"assistant","content":"News"}, "stop", {}
+        with tempfile.TemporaryDirectory() as d:
+            store=Store(Path(d)/"db.sqlite")
+            runtime=Runtime(store,{},Fake())
+            job,_=store.create_job({"request_id":"news","mode":"chat","model":"fixture","prompt":"Новости науки на сегодня"})
+            with patch("host.internet.call",return_value={"source":"Google News","results":[{"url":"https://example.org/news","title":"A"}]}) as call:
+                self.assertEqual(runtime.run(job,threading.Event())[0],"completed")
+            call.assert_called_once_with("web_search",{"query":"Новости науки на сегодня"},unittest.mock.ANY)
 
     def test_weather_fallback_and_source(self):
         fixture={"current_condition":[{"temp_C":"-8","FeelsLikeC":"-12","humidity":"93","windspeedKmph":"6","weatherCode":"122"}],
@@ -44,7 +81,7 @@ class InternetTests(unittest.TestCase):
             if "duckduckgo" in base: raise RuntimeError("HTTP 429")
             return rss
         with patch("host.internet._fetch",side_effect=fetch):
-            result=internet.search("public news")
+            result=internet.search("public topic")
         self.assertEqual(result["source"],"Bing")
         self.assertEqual(result["results"][0]["title"],"News")
 
@@ -63,7 +100,7 @@ class InternetTests(unittest.TestCase):
             barrier.wait(timeout=2)
             return [{"url":"https://example.org/a","title":"A"}]
         with patch.dict("os.environ",{},clear=True), patch("host.internet._duckduckgo",side_effect=provider), patch("host.internet._bing",side_effect=provider):
-            self.assertEqual(internet.search("public topic")["sources"],["DuckDuckGo","Bing"])
+            self.assertEqual(internet.search("public topic")["sources"],["DuckDuckGo"]) # Duplicate URLs cite the first actual result.
 
     def test_first_visible_chunk_is_persisted_immediately(self):
         with tempfile.TemporaryDirectory() as d:
