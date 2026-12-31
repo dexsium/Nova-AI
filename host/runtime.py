@@ -89,7 +89,7 @@ class Runtime:
     def worker(self):
         while True:
             job,cancel=self.items.get()
-            jid=job["id"]; timer=threading.Timer(self.config.get("job_timeout",1800),cancel.set); timer.start()
+            jid=job["id"]; started=time.monotonic(); print(f"[Speed] Queue: {max(0,now()-job['created']):.2f}s",flush=True); timer=threading.Timer(self.config.get("job_timeout",1800),cancel.set); timer.start()
             try:
                 if cancel.is_set(): raise InterruptedError()
                 self.status(jid,"running")
@@ -103,11 +103,12 @@ class Runtime:
                     self.store.finish(jid,"failed",""); self.notify(jid,"failed")
             finally:
                 timer.cancel()
+                print(f"[Speed] Host total: {time.monotonic()-started:.2f}s",flush=True)
                 with self.lock: self.cancels.pop(jid,None)
                 self.items.task_done()
     def run(self,job,cancel):
         jid=job["id"]
-        pending=[]; last_flush=time.monotonic()
+        pending=[]; last_flush=time.monotonic(); first_stream_kinds=set(); round_started=None; round_seen=set()
         def flush():
             nonlocal last_flush
             for kind,text in pending:self.store.event(jid,kind,{"text":text})
@@ -115,9 +116,14 @@ class Runtime:
         def emit(kind,payload):
             if kind in ("content","reasoning_content"):
                 text=payload["text"]
+                if kind not in round_seen and round_started is not None:
+                    round_seen.add(kind)
+                    label="First visible text" if kind=="content" else "First reasoning token"
+                    print(f"[Speed] {label}: {time.monotonic()-round_started:.2f}s from model request",flush=True)
                 if pending and pending[-1][0]==kind:pending[-1]=(kind,pending[-1][1]+text)
                 else:pending.append((kind,text))
-                if time.monotonic()-last_flush>=.15 or sum(len(v) for _,v in pending)>4096:flush()
+                if kind not in first_stream_kinds or time.monotonic()-last_flush>=.15 or sum(len(v) for _,v in pending)>4096:
+                    first_stream_kinds.add(kind); flush()
             else:
                 flush();self.store.event(jid,kind,payload)
         rows=self.store.query("SELECT role,content FROM messages WHERE chat=? ORDER BY id DESC LIMIT 100",(job["chat"],))
@@ -157,7 +163,17 @@ class Runtime:
         instructions+="\nВыбирай подход автоматически по запросу: отвечай, объясняй, планируй или анализируй без ручного выбора режима. Если основной источник погоды недоступен, инструмент сам перебирает несколько резервных; при недоступности всех вызови web_search и обозначь ограничение. Для погоды используй только первый успешный источник и не объединяй показатели разных сервисов; не повторяй успешный запрос для одного города. Для просьб «поищи/посмотри в интернете» обязательно используй результаты реального поиска; если Host уже предоставил результаты, не повторяй тот же запрос без причины. Поиск может использовать резервный движок, называй фактический источник, не утверждай что проверил Яндекс, если он не был использован. Не выдавай поисковые сниппеты за проверенные текущие измерения.\n"+visuals.INSTRUCTIONS
         messages.insert(0,{"role":"system","content":instructions})
         limit=self.config.get("max_iterations",32); calls=0; last=""; cards=[]; sources=[]; weather_cache={}; weather_cards=set()
-        searched=False; weather_checked=False
+        searched=False; weather_checked=False; search_cache={}
+        def internet_call(name,args):
+            start=time.monotonic()
+            try:
+                key=(name,args.get("query","").strip().casefold()) if name=="web_search" and isinstance(args,dict) and set(args)=={"query"} and isinstance(args.get("query"),str) else None
+                if key and key in search_cache: return search_cache[key]
+                value=internet.call(name,args,cancel)
+                if key and value.get("results"): search_cache[key]=value
+                return value
+            finally:
+                print(f"[Speed] Internet tool: {time.monotonic()-start:.2f}s",flush=True)
         def collect(value,name):
             nonlocal searched,weather_checked
             if name=="web_search":
@@ -190,7 +206,7 @@ class Runtime:
             cid="nova-search-"+uuid.uuid4().hex
             emit("tool_start",{"id":cid,"name":"web_search"})
             try:
-                value=internet.call("web_search",{"query":query},cancel)
+                value=internet_call("web_search",{"query":query})
                 collect(value,"web_search")
                 result={"ok":True,"result":value}
             except InterruptedError: raise
@@ -208,8 +224,12 @@ class Runtime:
         for i in range(limit):
             if cancel.is_set(): raise InterruptedError()
             if len(pack(messages))>max(9000000,self.config.get("context_chars",250000)*8): return "needs_review","Достигнут лимит контекста."
+            round_started=time.monotonic(); round_seen.clear(); first_stream_kinds.clear()
             try: msg,finish,stats=self.provider.complete(messages,job["model"],tools,cancel,emit,opts)
-            finally: flush()
+            finally:
+                flush()
+                print(f"[Speed] Model pass {i+1}: {time.monotonic()-round_started:.2f}s",flush=True)
+                round_started=None
             if stats: emit("statistics",stats)
             messages.append(msg); last=msg.get("content") or last
             if finish=="length": return "length",final(last)
@@ -238,7 +258,7 @@ class Runtime:
                         if weather_key and weather_key in weather_cache:
                             value=weather_cache[weather_key]
                         else:
-                            value=internet.call(name,args,cancel)
+                            value=internet_call(name,args)
                             if weather_key and not value.get("error"): weather_cache[weather_key]=value
                         collect(value,name)
                     elif toolset and name not in internet.NAMES:
