@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 import PDFKit
+import Network
 @MainActor final class NovaState: ObservableObject {
     @Published var endpoints:[Endpoint] = []
     @Published var current:Endpoint?
@@ -35,12 +36,22 @@ import PDFKit
     @Published var busy=false
     private var api:API?
     private var watcher:Task<Void,Never>?
+    private let networkMonitor = NWPathMonitor()
     init() {
         if let d=UserDefaults.standard.data(forKey:"hosts"), let list=try? JSONDecoder().decode([Endpoint].self,from:d) { endpoints=list }
         if let first=endpoints.first { select(first) }
+        networkMonitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                await self.api?.resetRoutes()
+                await self.refresh()
+            }
+        }
+        networkMonitor.start(queue:DispatchQueue(label:"NovaAI.Network"))
     }
+    deinit { networkMonitor.cancel() }
     func select(_ endpoint:Endpoint) {
-        watcher?.cancel(); current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;availablePlugins=[];selectedPlugin=nil;attachments=[]
+        watcher?.cancel(); api=nil; current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;availablePlugins=[];selectedPlugin=nil;attachments=[]
         guard let token=Keychain.get(endpoint.host_id) else { error="Компьютер не сопряжён"; return }
         do { api=try API(endpoint:endpoint,token:token); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
     }
@@ -67,6 +78,24 @@ import PDFKit
         if let ep=current { Keychain.delete(ep.id); endpoints.removeAll {$0.id==ep.id}; UserDefaults.standard.set(try? JSONEncoder().encode(endpoints),forKey:"hosts") }
         current=nil; activeChat=nil; messages=[];events=[];liveContent="";chats=[];jobs=[];selectedPlugin=nil;availablePlugins=[];attachments=[]
     }
+    func configureRemote(_ address: String) {
+        guard let ep=current, let token=Keychain.get(ep.id) else { return }
+        guard activeJob == nil || activeJob?.terminal == true else {
+            error="Дождись завершения текущего ответа"; return
+        }
+        let value=address.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard API.validRemote(value), API.validPin(ep.fingerprint) else {
+            error="Требуется HTTPS-адрес и привязка Host с отпечатком TLS"; return
+        }
+        guard ep.remote_address != value else { return }
+        var updated=ep; updated.remote_address=value
+        do {
+            let client=try API(endpoint:updated,token:token)
+            endpoints=endpoints.map { $0.id == ep.id ? updated : $0 }
+            UserDefaults.standard.set(try JSONEncoder().encode(endpoints),forKey:"hosts")
+            current=updated; api=client
+        } catch { self.error=error.localizedDescription }
+    }
     private var cacheURL:URL? {
         guard let id=current?.id else {return nil}
         let folder=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
@@ -82,6 +111,10 @@ import PDFKit
             let status:HostStatus=try await api.get("/v1/status")
             guard status.host_id==current?.id else {throw APIError(message:"Неверный Host")}
             connected=true;strata=status.strata;models=status.models
+            if let remote=status.remote_address, API.validRemote(remote), API.validPin(current?.fingerprint),
+               current?.remote_address != remote, (activeJob == nil || activeJob?.terminal == true), self.api === api {
+                configureRemote(remote)
+            }
             availablePlugins=(status.internet_tools ?? []).compactMap(NovaPlugin.init(rawValue:))
             if let selectedPlugin, !availablePlugins.contains(selectedPlugin) { self.selectedPlugin=nil }
             if !models.contains(where:{$0.id==model}) {model=models.first?.id ?? ""}
