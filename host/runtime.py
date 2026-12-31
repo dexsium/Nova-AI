@@ -108,13 +108,17 @@ class Runtime:
                 self.items.task_done()
     def run(self,job,cancel):
         jid=job["id"]
-        pending=[]; last_flush=time.monotonic(); first_stream_kinds=set(); round_started=None; round_seen=set()
+        pending=[]; run_started=time.monotonic(); last_flush=run_started; first_stream_kinds=set(); round_started=None; round_seen=set(); visible_logged=False
         def flush():
             nonlocal last_flush
             for kind,text in pending:self.store.event(jid,kind,{"text":text})
             pending.clear(); last_flush=time.monotonic()
         def emit(kind,payload):
+            nonlocal visible_logged
             if kind in ("content","reasoning_content"):
+                if kind=="content" and not visible_logged:
+                    visible_logged=True
+                    print(f"[Speed] First visible from Host start: {time.monotonic()-run_started:.2f}s",flush=True)
                 text=payload["text"]
                 if kind not in round_seen and round_started is not None:
                     round_seen.add(kind)
@@ -198,6 +202,40 @@ class Runtime:
                     if safe not in text: links.append("["+parsed.hostname+"]("+safe+")")
                 if links: text=(text or "")+"\n\n**Источники поиска:** "+" · ".join(links)
             return visuals.append_cards(text or "",cards)
+        # A plain city weather query can be resolved before model inference.
+        # Keep complex prompts, attachments, project context and explicit reasoning on the normal path.
+        fast_weather=internet.simple_weather_request(job["prompt"]) if job["mode"]=="chat" and not attachments and not opts.get("reasoning_effort") else None
+        if fast_weather and web_enabled:
+            cid="nova-weather-"+uuid.uuid4().hex; args={"city":fast_weather["city"]}
+            emit("tool_start",{"id":cid,"name":"get_weather"})
+            try:
+                value=internet_call("get_weather",args)
+                collect(value,"get_weather")
+                result={"ok":not value.get("error"),"result":value}
+                weather_cache[args["city"].casefold()]=value
+            except InterruptedError: raise
+            except Exception as exc:
+                result={"ok":False,"error":str(exc)[:1000]}
+            emit("tool_result",{"id":cid,"name":"get_weather",**result})
+            calls+=1
+            if cards and result["ok"]:
+                days=cards[0].get("days",[])
+                note={"MET Norway":"Модельный прогноз; время и границы суток — UTC.",
+                      "wttr.in":"Число дней прогноза зависит от доступных данных поставщика.",
+                      "OpenWeather":"Только текущие условия; прогноз не предоставлен."}.get(value.get("source"),"")
+                if not days and (fast_weather["forecast"] or fast_weather["week"]):
+                    note="Источник предоставил только текущие условия; прогноз недоступен."
+                elif fast_weather["week"] and len(days)<7:
+                    note=f"Доступно дней прогноза: {len(days)} из 7. Остальные дни источник не предоставил."
+                elif not note:
+                    note="Актуальные данные о погоде."
+                if cancel.is_set(): raise InterruptedError()
+                print(f"[Speed] Direct weather answer (0 model passes): {time.monotonic()-run_started:.2f}s",flush=True)
+                return "completed",final(note)
+            # If no valid card, let the model explain available evidence or try a different method.
+            messages.extend([{"role":"assistant","content":None,"tool_calls":[{"id":cid,"type":"function","function":{"name":"get_weather","arguments":json.dumps(args,ensure_ascii=False)}}]},
+                             {"role":"tool","tool_call_id":cid,"content":pack(result)[:100000]}])
+            messages[0]["content"]+="\nHost уже запросил погоду; используй полученный результат. Не повторяй тот же запрос, если он завершился ошибкой. При наличии только поисковых сниппетов явно обозначь ограничение."
         requested,query=internet.explicit_search(job["prompt"])
         if not requested and job["mode"]=="chat" and not attachments: requested,query=internet.news_request(job["prompt"])
         if requested and not web_enabled:
@@ -231,7 +269,12 @@ class Runtime:
                 flush()
                 print(f"[Speed] Model pass {i+1}: {time.monotonic()-round_started:.2f}s",flush=True)
                 round_started=None
-            if stats: emit("statistics",stats)
+            if stats:
+                emit("statistics",stats)
+                usage=stats.get("usage")
+                if isinstance(usage,dict):
+                    counts=" ".join(f"{key}={usage[key]}" for key in ("prompt_tokens","completion_tokens","total_tokens") if isinstance(usage.get(key),(int,float)))
+                    if counts: print(f"[Speed] Model pass {i+1} tokens: {counts}",flush=True)
             messages.append(msg); last=msg.get("content") or last
             if finish=="length": return "length",final(last)
             tc=msg.get("tool_calls",[])
