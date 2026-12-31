@@ -21,7 +21,6 @@ import UIKit
     @Published var devices:[Device]=[]
     @Published var metrics:Metrics?
     @Published var gpuHistory:[Double]=[]
-    @Published var mode="chat"
     @Published var project:String?
     @Published var temperature=0.7
     @Published var maxTokens=4096
@@ -97,9 +96,10 @@ import UIKit
         guard let api else{return}
         do{let _:JSONValue=try await api.get("/v1/chats/"+id+"/update",body:fields);await refresh()}catch{self.error=error.localizedDescription}
     }
-    func newChat() {watcher?.cancel();activeChat=nil;activeJob=nil;messages=[];events=[];mode="chat";project=nil}
+    func newChat() {watcher?.cancel();activeChat=nil;activeJob=nil;messages=[];events=[];project=nil}
     func open(_ chat:Chat) async {
         newChat();activeChat=chat.id
+        if let latest = jobs.filter({$0.chat == chat.id}).max(by: {$0.created < $1.created}), let id=latest.project, projects.contains(where: {$0.id == id}) { project=id }
         if let u=messageCache(chat.id),let d=try? Data(contentsOf:u),let v=try? JSONDecoder().decode([Message].self,from:d){messages=v}
         guard let api else{return}
         do {
@@ -109,14 +109,13 @@ import UIKit
     }
     func send(_ prompt:String) async {
         guard let api,!model.isEmpty,!prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {error="Выберите доступную модель";return}
-        if mode != "chat" && project==nil {error="Выберите рабочий проект";return}
         busy=true;defer {busy=false}
-        var body:[String:Any]=["request_id":UUID().uuidString,"prompt":prompt,"model":model,"mode":mode,"options":["temperature":temperature,"max_tokens":maxTokens,"attachments":attachments.map{["name":$0.name,"mime":$0.mime,"data":$0.data.base64EncodedString()]}]]
+        var body:[String:Any]=["request_id":UUID().uuidString,"prompt":prompt,"model":model,"mode":project == nil ? "chat" : "auto","options":["temperature":temperature,"max_tokens":maxTokens,"attachments":attachments.map{["name":$0.name,"mime":$0.mime,"data":$0.data.base64EncodedString()]}]]
         if ["low","medium","high"].contains(reasoningEffort), var options=body["options"] as? [String:Any] {
             options["reasoning_effort"]=reasoningEffort; body["options"]=options
         }
         if let activeChat {body["chat"]=activeChat}
-        if let project,mode != "chat" {body["project"]=project}
+        if let project {body["project"]=project}
         do {
             let job:Job=try await api.get("/v1/jobs",body:body);activeChat=job.chat;attachments=[]
             messages=try await api.get("/v1/chats/"+job.chat+"/messages");saveMessages(job.chat);watch(job)
