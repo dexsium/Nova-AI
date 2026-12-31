@@ -1,4 +1,4 @@
-import codecs, json, threading, urllib.request, urllib.parse
+import codecs, json, threading, urllib.request, urllib.parse, urllib.error
 
 def sse_events(chunks):
     decoder=codecs.getincrementaldecoder("utf-8")()
@@ -46,11 +46,18 @@ class Provider:
             return json.loads(r.read(2000000)).get("data",[])
     def complete(self,messages,model,tools,cancel,emit,params=None):
         body={"model":model,"messages":messages,"stream":True}
-        body.update({k:v for k,v in (params or {}).items() if k in ("temperature","top_p","max_tokens")})
+        body.update({k:v for k,v in (params or {}).items() if k in ("temperature","top_p","max_tokens","reasoning_effort")})
         if tools: body.update(tools=tools,tool_choice="auto")
         content=[]; calls={}; finish=None; stats={}; finished=False
         if cancel.is_set(): raise InterruptedError()
-        with self.request("/chat/completions",body) as response:
+        try:
+            response=self.request("/chat/completions",body)
+        except urllib.error.HTTPError as exc:
+            if "reasoning_effort" in body and exc.code in (400,422):
+                exc.close()
+                raise RuntimeError("Strata отклонила запрос с выбранным уровнем рассуждения. Выберите Авто или проверьте поддержку reasoning_effort в модели.") from None
+            raise
+        with response:
             done=threading.Event()
             def closer():
                 while not done.wait(.2):
