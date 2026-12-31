@@ -67,7 +67,7 @@ struct RootView:View {
                 let travel = historyOpen ? width + drawerOffset : openingOffset
                 let progress = min(1, max(0, travel / width))
                 // The chat stays in place. Its blur ramps up early, independently of the sliding list.
-                let backdropProgress = min(1, progress * 2.8)
+                let backdropProgress = progress * (2 - progress)
                 ZStack(alignment: .leading) {
                     TabView(selection: $selection) {
                         ChatView(history: $historyOpen, historyRevision: historyRevision)
