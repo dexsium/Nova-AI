@@ -18,7 +18,15 @@ struct Invitation: Codable {
 struct PairResponse: Decodable { let device_id: String; let token: String; let host_id: String }
 struct ModelInfo: Codable, Identifiable { let id: String; let context_length: Int?; let max_model_len: Int? }
 struct Models: Decodable { let data: [ModelInfo] }
-struct HostStatus: Decodable { let host_id: String; let strata: Bool; let models: [ModelInfo]; let active_jobs: Int }
+struct HostStatus: Decodable { let host_id: String; let strata: Bool; let models: [ModelInfo]; let active_jobs: Int; let internet_tools: [String]? }
+enum NovaPlugin: String, Identifiable {
+    case webSearch = "web_search"
+    case weather = "get_weather"
+    var id: String { rawValue }
+    var title: String { self == .webSearch ? "Поиск в интернете" : "Погода" }
+    var icon: String { self == .webSearch ? "globe" : "cloud.sun" }
+    var detail: String { self == .webSearch ? "Найти актуальные сведения и источники" : "Проверить текущую погоду и прогноз" }
+}
 struct Project: Codable, Identifiable { let id: String; let name: String; let path: String; let mode: String }
 struct Chat: Codable, Identifiable { let id: String; let title: String; let model: String; let archived: Int; let pinned: Int; let updated: Double }
 struct Message: Codable, Identifiable { let id: Int; let role: String; let content: String }
