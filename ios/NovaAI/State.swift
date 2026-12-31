@@ -124,9 +124,9 @@ import UIKit
             while !Task.isCancelled {
                 do {
                     try await api.stream(job.id,after:self.events.last?.seq ?? 0) { event in
-                        if self.activeJob?.id==job.id && event.seq > (self.events.last?.seq ?? 0) {self.events.append(event);if event.kind=="approval"{Task{self.approvals=(try? await api.get("/v1/approvals")) ?? self.approvals}}}
+                        if self.activeJob?.id==job.id && event.seq > (self.events.last?.seq ?? 0) {self.connected=true;self.events.append(event);if event.kind=="approval"{Task{self.approvals=(try? await api.get("/v1/approvals")) ?? self.approvals}}}
                     }
-                    let updated:Job=try await api.get("/v1/jobs/"+job.id);self.activeJob=updated
+                    let updated:Job=try await api.get("/v1/jobs/"+job.id);guard !Task.isCancelled,self.activeJob?.id==job.id else{return};self.connected=true;self.activeJob=updated
                     self.approvals=try await api.get("/v1/approvals")
                     if updated.terminal {
                         if self.activeChat==updated.chat {self.messages=(try? await api.get("/v1/chats/"+updated.chat+"/messages")) ?? self.messages;self.saveMessages(updated.chat)}
