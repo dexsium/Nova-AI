@@ -258,6 +258,7 @@ struct ChatView: View {
     @State private var importer = false
     @State private var modelPicker = false
     @State private var greeting = NovaGreeting.next()
+    @State private var autoFollow = true
     @FocusState private var composerFocused: Bool
     private var running: Bool { state.activeJob.map { !$0.terminal } ?? false }
     private var canSend: Bool {
@@ -331,7 +332,7 @@ struct ChatView: View {
                         if state.busy && !running { NovaThinking() }
                         if let job = state.activeJob {
                             if !job.terminal {
-                                let content = state.events.filter { $0.kind == "content" }.map { $0.text }.joined()
+                                let content = state.liveContent
                                 if !content.isEmpty {
                                     NovaMessageText(content: content)
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -373,10 +374,23 @@ struct ChatView: View {
                 .onChange(of: state.messages.count) { _, _ in
                     if !composerFocused { proxy.scrollTo("end", anchor: .bottom) }
                 }
-                .onChange(of: state.events.count) { _, count in
-                    if !composerFocused && count % 8 == 0 { proxy.scrollTo("end", anchor: .bottom) }
+                .onScrollPhaseChange { _, phase in
+                    if phase == .interacting { autoFollow = false }
+                }
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 70
+                } action: { _, nearBottom in
+                    if nearBottom { autoFollow = true }
+                }
+                .onChange(of: state.liveContent.count) { _, _ in
+                    if !composerFocused && autoFollow { proxy.scrollTo("end", anchor: .bottom) }
+                }
+                .onChange(of: state.activeJob?.id) { _, _ in
+                    autoFollow = true
+                    if !composerFocused { proxy.scrollTo("end", anchor: .bottom) }
                 }
                 .onChange(of: state.activeChat) { _, _ in
+                    autoFollow = true
                     proxy.scrollTo("end", anchor: .bottom)
                 }
             }
