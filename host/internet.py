@@ -290,7 +290,7 @@ def is_news(query):
 
 def news_request(prompt):
     # Auto-run only a short, clearly public news request, not arbitrary conversation history.
-    if not re.match(r"(?i)^\s*(?:(?:дай|покажи|какие|расскажи|найди|поищи|посмотри)\s+)?(?:новост\w*|сводк\w*)\b",prompt):
+    if not re.match(r"(?i)^\s*(?:(?:дай|покажи|какие|расскажи|найди|поищи|посмотри|слушай|так)\s*[, ]*\s*)*(?:(?:свежие|последние|актуальные|главные)\s+)?(?:новост\w*|сводк\w*)\b",prompt):
         return False,None
     if re.search(r"(?i)\b(?:мо[йяёиех]|моего|моей|моему|моём|наш\w*|личн\w*|внутренн\w*|файл\w*|документ\w*|проект\w*)\b",prompt): return False,None
     return True,public_query(prompt.strip(" .?!"))
@@ -396,10 +396,41 @@ def public_query(value):
     if re.search(r"(?i)(?:api[_ -]?key|password|пароль|секретный ключ|токен доступа|authorization|bearer\s|-----BEGIN|[A-Za-z]:\\|file://|https?://(?:localhost|127\.|192\.168\.|10\.)|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\+?\d[\d ()-]{9,}\d)",value): return None
     return value
 
+def simple_weather_request(prompt):
+    """Recognize only self-contained city weather requests; never infer a private location."""
+    value=" ".join(prompt.strip(" \t\r\n.?!").split())
+    match=re.fullmatch(r"(?i)(?:пожалуйста[ ,]+)?(?:какая\s+)?(?P<kind>погода|прогноз\s+погоды)(?:\s+(?P<early>сейчас|сегодня))?(?:\s*:\s*|\s+(?P<prep>в|во)\s+|\s+)(?P<city>[А-ЯЁа-яёA-Za-z][А-ЯЁа-яёA-Za-z-]*(?:\s+[А-ЯЁа-яёA-Za-z][А-ЯЁа-яёA-Za-z-]*){0,2}?)(?:\s+(?P<period>сейчас|сегодня|на\s+сегодня|на\s+неделю|на\s+7\s+дней))?",value)
+    if not match: return None
+    city=match["city"]
+    # Normalize common locative forms; leave unknown inflected names to the model.
+    aliases={"омске":"Омск","омск":"Омск","москве":"Москва","москва":"Москва",
+             "санкт-петербурге":"Санкт-Петербург","санкт-петербург":"Санкт-Петербург",
+             "новосибирске":"Новосибирск","новосибирск":"Новосибирск",
+             "екатеринбурге":"Екатеринбург","екатеринбург":"Екатеринбург",
+             "казани":"Казань","казань":"Казань","тюмени":"Тюмень","тюмень":"Тюмень",
+             "красноярске":"Красноярск","красноярск":"Красноярск",
+             "нижнем новгороде":"Нижний Новгород","нижний новгород":"Нижний Новгород",
+             "ростове-на-дону":"Ростов-на-Дону","ростов-на-дону":"Ростов-на-Дону",
+             "владивостоке":"Владивосток","владивосток":"Владивосток",
+             "сочи":"Сочи","самаре":"Самара","самара":"Самара","перми":"Пермь","пермь":"Пермь",
+             "челябинске":"Челябинск","челябинск":"Челябинск","уфе":"Уфа","уфа":"Уфа"}
+    if re.search(r"(?i)\b(?:сейчас|сегодня|завтра|неделю|городе|город|моём|моем|моём|нашем|дома|здесь|там|улице|районе|пароль|секрет|вчера|будет|и|или|сравни|чем|как)\b",city): return None
+    if city.casefold() in aliases: city=aliases[city.casefold()]
+    elif match["prep"] and re.search("[А-Яа-яЁё]",city): return None
+    elif not all(word[0].isupper() for word in city.split()): return None
+    if not public_query(city): return None
+    period=(match["period"] or "").casefold()
+    return {"city":city,"week":period in ("на неделю","на 7 дней"),"forecast":match["kind"].casefold().startswith("прогноз")}
+
 def explicit_search(prompt):
     match=re.match(r"(?is)^\s*(?:(?:а|ну|пожалуйста|давай|можешь|сможешь|слушай|так)\s*[, ]*\s*)*(?:поищи|найди|посмотри|проверь|погугли|поищите|найдите|посмотрите|проверьте)\s+(?:(?:пожалуйста|информацию)\s*[,]?\s*)*(?:в\s+интернете|в\s+сети|в\s+вебе|онлайн)\s*[:\-—,]?\s*(.*)$",prompt)
+    if not match:
+        # "Найди цены RTX 3080 в интернете" is as explicit as the prefix form.
+        match=re.fullmatch(r"(?is)\s*(?:поищи|найди|посмотри|проверь|погугли|поищите|найдите|посмотрите|проверьте)\s+(.+?)\s+(?:в\s+интернете|в\s+сети|в\s+вебе|онлайн)\s*[.?!]?\s*",prompt)
     if not match: return False,None
-    return True,public_query(match.group(1).strip(" .?!"))
+    query=match.group(1).strip(" .?!")
+    if re.search(r"(?i)\b(?:мо[йяёиех]|моего|моей|моему|моём|наш\w*|личн\w*|внутренн\w*|файл\w*|документ\w*|проект\w*)\b",query): return True,None
+    return True,public_query(query)
 
 def call(name,args,cancel):
     if cancel.is_set(): raise InterruptedError()
