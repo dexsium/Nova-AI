@@ -7,6 +7,20 @@ final class NovaAITests: XCTestCase {
         let event = try JSONDecoder().decode(AgentEvent.self,from:Data(json.utf8))
         XCTAssertEqual(event.text,"Привет")
     }
+    func testRemoteRequiresPinnedHTTPS() throws {
+        let local = "https://192.168.1.2:47900"
+        let remote = "https://203.0.113.1:47901"
+        var ep = Endpoint(host_id:"x",address:local,fingerprint:nil)
+        ep.remote_address = remote
+        XCTAssertThrowsError(try API(endpoint:ep,token:"fixture"))
+        var pinned = Endpoint(host_id:"x",address:local,fingerprint:String(repeating:"a",count:64))
+        pinned.remote_address = remote
+        XCTAssertNoThrow(try API(endpoint:pinned,token:"fixture"))
+        pinned.remote_address = "http://203.0.113.1:47901"
+        XCTAssertThrowsError(try API(endpoint:pinned,token:"fixture"))
+        let old = #"{"host_id":"x","address":"https://192.168.1.2:47900","fingerprint":null}"#
+        XCTAssertNil(try JSONDecoder().decode(Endpoint.self,from:Data(old.utf8)).remote_address)
+    }
     func testRejectHTTP() throws {
         XCTAssertThrowsError(try API(endpoint:Endpoint(host_id:"x",address:"http://192.168.1.2:47900",fingerprint:nil),token:nil))
     }
