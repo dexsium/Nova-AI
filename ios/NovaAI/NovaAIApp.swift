@@ -51,7 +51,7 @@ struct RootView:View {
     @State private var unlocked=false
     @State private var historyOpen = false
     @State private var browserPage: NovaBrowserPage?
-    @GestureState private var drawerOffset: CGFloat = 0
+    @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.22))) private var drawerOffset: CGFloat = 0
     @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.22))) private var openingOffset: CGFloat = 0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var selection = 0
@@ -63,6 +63,11 @@ struct RootView:View {
             else if state.current==nil { PairView() }
             else {
                 GeometryReader { rootGeo in
+                let width = max(1, rootGeo.size.width)
+                let travel = historyOpen ? width + drawerOffset : openingOffset
+                let progress = min(1, max(0, travel / width))
+                // The chat stays in place. Its blur ramps up early, independently of the sliding list.
+                let backdropProgress = min(1, progress * 2.8)
                 ZStack(alignment: .leading) {
                     TabView(selection: $selection) {
                         ChatView(history: $historyOpen, historyRevision: historyRevision)
@@ -88,14 +93,20 @@ struct RootView:View {
                     .onChange(of: state.project) { _, project in if project != nil { selection = 0; historyRevision += 1 } }
                     .accessibilityHidden(historyOpen)
                     .allowsHitTesting(!historyOpen)
-                    .blur(radius: reduceTransparency ? 0 : 14 * (historyOpen ? 1 : min(1, openingOffset / max(1, rootGeo.size.width))), opaque: true)
+                    .blur(radius: reduceTransparency ? 0 : 22 * backdropProgress, opaque: true)
                     Group {
-                        Color.black.opacity(Double(0.10 * (historyOpen ? 1 : min(1, openingOffset / max(1, rootGeo.size.width))))).ignoresSafeArea()
+                        LinearGradient(
+                            colors: [NovaPalette.canvas.opacity(reduceTransparency ? 1 : 0.82),
+                                     NovaPalette.canvas.opacity(reduceTransparency ? 1 : 0.48)],
+                            startPoint: .leading, endPoint: .trailing
+                        )
+                            .opacity(Double(backdropProgress))
+                            .ignoresSafeArea()
                             .onTapGesture { historyOpen = false }
                             .accessibilityHidden(true)
                             .allowsHitTesting(historyOpen).zIndex(1)
                         GeometryReader { geo in
-                            HistoryView(choose: { chat in
+                            HistoryView(isOpen: historyOpen, choose: { chat in
                                 historyOpen = false
                                 selection = 0
                                 historyRevision += 1
@@ -112,26 +123,18 @@ struct RootView:View {
                                 selection = 3
                             })
                             .frame(width: geo.size.width, height: geo.size.height)
-                            .background {
-                                if reduceTransparency {
-                                    NovaPalette.canvas.ignoresSafeArea()
-                                } else {
-                                    Rectangle().fill(.ultraThinMaterial)
-                                        .overlay(NovaPalette.canvas.opacity(0.45))
-                                        .ignoresSafeArea()
-                                }
-                            }
                             .contentShape(Rectangle())
-                            .offset(x: historyOpen ? drawerOffset : -geo.size.width + openingOffset)
+                            .opacity(Double(min(1, progress * 1.8)))
+                            .offset(x: reduceMotion ? 0 : (progress - 1) * width)
                             .simultaneousGesture(
-                                DragGesture(minimumDistance: 18)
+                                DragGesture(minimumDistance: 18, coordinateSpace: .named("novaDrawer"))
                                     .updating($drawerOffset) { value, offset, _ in
                                         if value.translation.width < 0 && abs(value.translation.width) > abs(value.translation.height) * 1.4 {
-                                            offset = value.translation.width
+                                            offset = max(-width, value.translation.width)
                                         }
                                     }
                                     .onEnded { value in
-                                        if value.translation.width < -60 && abs(value.translation.width) > abs(value.translation.height) * 1.4 {
+                                        if value.translation.width < -45 && abs(value.translation.width) > abs(value.translation.height) * 1.4 && (-value.translation.width > width * 0.28 || -value.predictedEndTranslation.width > width * 0.55) {
                                             historyOpen = false
                                         }
                                     }
@@ -792,6 +795,7 @@ struct HistoryView: View {
     @State private var rename: Chat?
     @State private var title = ""
     @FocusState private var searchFocused: Bool
+    let isOpen: Bool
     let choose: (Chat) -> Void
     let newChat: () -> Void
     let close: () -> Void
@@ -893,6 +897,7 @@ struct HistoryView: View {
             }
             Button("Отмена", role: .cancel) { rename = nil }
         }
+        .onChange(of: isOpen) { _, open in if !open { searchFocused = false } }
         .accessibilityAction(.escape) { close() }
     }
     private func row(_ chat: Chat) -> some View {
