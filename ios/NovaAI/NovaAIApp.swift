@@ -1100,8 +1100,22 @@ struct SettingsView:View {
     @AppStorage("appearance") private var appearance="system"
     @AppStorage("faceID") private var faceID=false
     @State private var pair=false
+    @State private var remoteAddress = ""
     var body:some View{NavigationStack{List{
         Section("Компьютеры"){ForEach(state.endpoints){ep in Button{state.select(ep)}label:{Label(ep.address,systemImage:state.current==ep ? "checkmark.circle.fill":"desktopcomputer")}};Button("Добавить компьютер"){pair=true};Button("Отключить текущий",role:.destructive){state.disconnect()}}
+        Section {
+            if let ep=state.current {
+                LabeledContent("Локальная сеть",value:ep.address)
+                TextField("https://IP:47901",text:$remoteAddress)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                Button("Сохранить удалённый адрес") {
+                    state.configureRemote(remoteAddress)
+                    Task { await state.refresh() }
+                }.disabled(remoteAddress.isEmpty || state.busy || state.activeJob?.terminal == false)
+            }
+        } header: { Text("Удалённый доступ") } footer: {
+            Text("При настроенном Relay приложение автоматически выбирает локальную сеть или защищённое удалённое соединение.")
+        }
         Section("Модели"){ForEach(state.models){m in Button{state.model=m.id}label:{VStack(alignment:.leading){Text(m.id);if let n=m.context_length ?? m.max_model_len{Text("Контекст: \(n)").font(.caption).foregroundStyle(.secondary)}}}};Text("Загрузка и остановка модели управляются в Strata.").font(.caption).foregroundStyle(.secondary)}
         Section {
             DisclosureGroup("Дополнительные параметры") {
@@ -1127,5 +1141,5 @@ struct SettingsView:View {
         Section("Навыки"){ForEach(state.skills,id:\.self){Text($0)}}
         Section("Устройства"){ForEach(state.devices){d in HStack{Text(d.name);Spacer();if d.revoked==0{Button("Отозвать",role:.destructive){Task{await state.revoke(d.id)}}}else{Text("Отозвано").foregroundStyle(.secondary)}}}}
         Section("О приложении"){Text("Nova AI \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")");Button("Проверить соединение"){Task{await state.refresh();await state.settings()}}}
-    }.scrollContentBackground(.hidden).background(NovaPalette.canvas).navigationTitle("Настройки").task{await state.settings()}.sheet(isPresented:$pair){PairView()}}}
+    }.scrollContentBackground(.hidden).background(NovaPalette.canvas).navigationTitle("Настройки").task{remoteAddress=state.current?.remote_address ?? "";await state.settings()}.onChange(of:state.current?.remote_address){_,address in remoteAddress=address ?? ""}.sheet(isPresented:$pair){PairView()}}}
 }
