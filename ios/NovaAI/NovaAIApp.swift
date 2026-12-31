@@ -19,6 +19,8 @@ struct RootView:View {
     @AppStorage("faceID") private var faceID=false
     @State private var unlocked=false
     @State private var historyOpen = false
+    @GestureState private var drawerOffset: CGFloat = 0
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var selection = 0
     @State private var historyRevision = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -31,14 +33,14 @@ struct RootView:View {
                     TabView(selection: $selection) {
                         ChatView(history: $historyOpen, historyRevision: historyRevision).tabItem {Label("Чаты",systemImage:"bubble.left.and.bubble.right")}.tag(0)
                         ProjectsView().tabItem {Label("Проекты",systemImage:"folder")}.tag(1)
-                        JobsView().tabItem {Label("Задания",systemImage:"list.bullet.rectangle")}.tag(2)
-                        ComputerView().tabItem {Label("Компьютер",systemImage:"desktopcomputer")}.tag(3)
-                        SettingsView().tabItem {Label("Настройки",systemImage:"gearshape")}.tag(4)
+                        ComputerView().tabItem {Label("Компьютер",systemImage:"desktopcomputer")}.tag(2)
+                        SettingsView().tabItem {Label("Настройки",systemImage:"gearshape")}.tag(3)
                     }.tint(NovaPalette.accent)
                     .onChange(of: state.project) { _, project in if project != nil { selection = 0; historyRevision += 1 } }
                     .accessibilityHidden(historyOpen)
+                    .blur(radius: historyOpen && !reduceTransparency ? 8 : 0, opaque: true)
                     if historyOpen {
-                        Color.black.opacity(0.46).ignoresSafeArea()
+                        Color.black.opacity(0.25).ignoresSafeArea()
                             .onTapGesture { historyOpen = false }
                             .accessibilityHidden(true)
                             .transition(.opacity).zIndex(1)
@@ -57,12 +59,35 @@ struct RootView:View {
                                 historyOpen = false
                             }, openSettings: {
                                 historyOpen = false
-                                selection = 4
+                                selection = 3
                             })
                             .frame(width: min(geo.size.width * 0.88, 400), height: geo.size.height)
-                            .background { NovaPalette.canvas.ignoresSafeArea(edges: [.top, .bottom]) }
+                            .background {
+                                if reduceTransparency {
+                                    NovaPalette.canvas.ignoresSafeArea(edges: [.top, .bottom])
+                                } else {
+                                    Rectangle().fill(.ultraThinMaterial)
+                                        .overlay(NovaPalette.canvas.opacity(0.70))
+                                        .ignoresSafeArea(edges: [.top, .bottom])
+                                }
+                            }
                             .overlay(alignment: .trailing) { Rectangle().fill(NovaPalette.line).frame(width: 1).ignoresSafeArea(edges: [.top, .bottom]) }
                             .shadow(color: .black.opacity(0.22), radius: 18, x: 8)
+                            .contentShape(Rectangle())
+                            .offset(x: drawerOffset)
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 18)
+                                    .updating($drawerOffset) { value, offset, _ in
+                                        if value.translation.width < 0 && abs(value.translation.width) > abs(value.translation.height) * 1.4 {
+                                            offset = value.translation.width
+                                        }
+                                    }
+                                    .onEnded { value in
+                                        if value.translation.width < -60 && abs(value.translation.width) > abs(value.translation.height) * 1.4 {
+                                            historyOpen = false
+                                        }
+                                    }
+                            )
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .transition(reduceMotion ? .opacity : .move(edge: .leading))
@@ -73,7 +98,7 @@ struct RootView:View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for:Notification.Name("NovaPushToken"))){_ in Task{await state.registerPush()}}
-        .onReceive(NotificationCenter.default.publisher(for:Notification.Name("NovaPushJob"))){_ in Task{await state.openPushJob()}}
+        .onReceive(NotificationCenter.default.publisher(for:Notification.Name("NovaPushJob"))){_ in historyOpen=false;selection=0;Task{await state.openPushJob()}}
         .onChange(of:phase){_,value in if value == .active {Task{await state.refresh()}};if value == .background && faceID {unlocked=false}}
         .alert("Nova AI",isPresented:Binding(get:{!state.error.isEmpty},set:{if !$0 {state.error=""}})){Button("Хорошо"){state.error=""}} message:{Text(state.error)}
     }
@@ -206,6 +231,7 @@ struct ChatView: View {
     let historyRevision: Int
     @State private var importer = false
     @State private var modelPicker = false
+    @State private var greeting = NovaGreeting.next()
     @FocusState private var composerFocused: Bool
     private var running: Bool { state.activeJob.map { !$0.terminal } ?? false }
     private var canSend: Bool {
@@ -228,17 +254,20 @@ struct ChatView: View {
             .fileImporter(isPresented: $importer, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result { for url in urls { state.addFile(url) } }
             }
+            .onAppear { if state.messages.isEmpty { greeting = NovaGreeting.next(excluding: greeting) } }
             .onDisappear { composerFocused = false }
             .onChange(of: state.activeChat) { _, _ in composerFocused = false }
             .onChange(of: historyRevision) { _, _ in
                 composerFocused = false
                 prompt = ""
+                greeting = NovaGreeting.next(excluding: greeting)
             }
         }
     }
     private func startNewChat() {
         composerFocused = false
         prompt = ""
+        greeting = NovaGreeting.next(excluding: greeting)
         state.newChat()
     }
     private var header: some View {
@@ -331,7 +360,8 @@ struct ChatView: View {
         switch last.kind {
         case "reasoning_content": return "Думаю…"
         case "content": return "Пишу ответ…"
-        case "tool_start": return "Выполняю инструмент…"
+        case "tool_start":
+            switch last.payload["name"]?.string { case "web_search": return "Ищу в интернете…"; case "get_weather": return "Проверяю погоду…"; default: return "Выполняю инструмент…" }
         case "tool_result": return "Обрабатываю результат…"
         case "plan": return "Составляю план…"
         case "approval": return "Ожидаю разрешения"
@@ -350,39 +380,13 @@ struct ChatView: View {
         return "Запрос принят Host"
     }
     private var welcome: some View {
-        VStack(spacing: 22) {
-            Image(systemName: "sparkle")
-                .font(.system(size: 50, weight: .semibold))
-                .foregroundStyle(LinearGradient(colors: [.white, NovaPalette.accent, NovaPalette.accent.opacity(0.75)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                .shadow(color: NovaPalette.accent.opacity(0.35), radius: 16)
-                .accessibilityHidden(true)
-            Text("Чем могу помочь?")
-                .font(.title2.weight(.semibold))
+        VStack(spacing: 17) {
+            Text(greeting)
+                .font(.title3.weight(.medium))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                suggestion("Написать код", icon: "chevron.left.forwardslash.chevron.right", draft: "Помоги написать код: ")
-                suggestion("Решить задачу", icon: "lightbulb", draft: "Помоги решить задачу: ")
-                suggestion("Создать изображение", icon: "photo", draft: "Создай изображение: ")
-                suggestion("Найти информацию", icon: "magnifyingglass", draft: "Найди информацию: ")
-            }.padding(.top, 6)
+                .padding(.horizontal, 12)
         }.frame(maxWidth: .infinity)
-    }
-    private func suggestion(_ title: String, icon: String, draft: String) -> some View {
-        Button {
-            prompt = draft
-            composerFocused = true
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: icon).font(.system(size: 22, weight: .medium)).foregroundStyle(NovaPalette.accent).frame(width: 25)
-                Text(title).font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 12).padding(.vertical, 10).frame(minHeight: 65)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 16))
-            .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(NovaPalette.line) }
-        }.buttonStyle(.plain)
     }
     private var modelMenu: some View {
         Button {
@@ -497,6 +501,22 @@ struct MessageView: View {
                 }.font(.system(size: 15)).foregroundStyle(.secondary).buttonStyle(.plain)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+private enum NovaGreeting {
+    static let lines = [
+        "Большие идеи начинаются с простого вопроса.",
+        "Что сегодня стоит узнать?",
+        "Любопытство — начало любого открытия.",
+        "Давай разберёмся в том, что важно.",
+        "Хорошая идея ждёт своего вопроса.",
+        "Маленький шаг может изменить многое.",
+        "От вопроса до решения — один разговор.",
+        "Сегодня отличный день, чтобы создать что-то новое.",
+        "Сложное становится проще, когда делишь его на части."
+    ]
+    static func next(excluding previous: String? = nil) -> String {
+        lines.filter { $0 != previous }.randomElement() ?? lines[0]
     }
 }
 private enum ReasoningLevel: String, CaseIterable, Identifiable {
@@ -670,7 +690,6 @@ struct HistoryView: View {
                 }
             }.padding(.horizontal, 16).padding(.vertical, 12)
         }
-        .background(NovaPalette.canvas)
         .alert("Переименовать диалог", isPresented: Binding(get: { rename != nil }, set: { if !$0 { rename = nil } })) {
             TextField("Название", text: $title)
             Button("Сохранить") {
@@ -705,8 +724,6 @@ struct HistoryView: View {
         }.buttonStyle(.plain)
         .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 12))
         .listRowBackground(Color.clear).listRowSeparator(.hidden)
-        .swipeActions { Button(chat.archived == 1 ? "Вернуть" : "Архив") { Task { await state.updateChat(chat.id, fields: ["archived": chat.archived == 0]) } }.tint(.gray) }
-        .swipeActions(edge: .leading) { Button(chat.pinned == 1 ? "Открепить" : "Закрепить") { Task { await state.updateChat(chat.id, fields: ["pinned": chat.pinned == 0]) } }.tint(NovaPalette.accent) }
         .contextMenu {
             Button { rename = chat; title = chat.title } label: { Label("Переименовать", systemImage: "pencil") }
             Button { Task { await state.updateChat(chat.id, fields: ["pinned": chat.pinned == 0]) } } label: { Label(chat.pinned == 1 ? "Открепить" : "Закрепить", systemImage: "pin") }
@@ -751,18 +768,6 @@ struct FileView:View {
     let project:String;let path:String
     @State private var text=""
     var body:some View{ScrollView([.horizontal,.vertical]){Text(text).font(.system(.caption,design:.monospaced)).textSelection(.enabled).padding()}.navigationTitle(path.components(separatedBy:"/").last ?? path).task{do{text=try await state.file(project,path)}catch{state.error=error.localizedDescription}}}
-}
-struct JobsView:View {
-    @EnvironmentObject var state:NovaState
-    var body:some View{NavigationStack{List{ForEach(state.jobs){job in NavigationLink{JobDetail(job:job)}label:{VStack(alignment:.leading,spacing:5){Text(job.prompt).lineLimit(2).font(.headline);Text(statusTitle(job.status)).font(.caption).foregroundStyle(.secondary);Text(Date(timeIntervalSince1970:job.created),style:.relative).font(.caption2)}}}}.scrollContentBackground(.hidden).background(NovaPalette.canvas).navigationTitle("Задания").refreshable{await state.refresh()}.task{await state.refresh()}}}
-}
-struct JobDetail:View {
-    @EnvironmentObject var state:NovaState
-    let job:Job
-    var body:some View{ScrollView{VStack(alignment:.leading,spacing:16){Text(job.prompt).font(.headline);Text(statusTitle(state.activeJob?.id==job.id ? state.activeJob?.status ?? job.status:job.status));if let result=job.result {Text(result).textSelection(.enabled)}
-        if state.activeJob?.id==job.id {AgentLog(events:state.events);ForEach(state.approvals.filter{$0.job==job.id}){ApprovalView(approval:$0)}}
-        if !job.terminal {Button("Остановить",role:.destructive){Task{await state.stop(job.id)}}}
-    }.padding()}.navigationTitle("Задание").task{state.watch(job)}}
 }
 struct ComputerView: View {
     @EnvironmentObject var state: NovaState
@@ -900,7 +905,25 @@ struct SettingsView:View {
     var body:some View{NavigationStack{List{
         Section("Компьютеры"){ForEach(state.endpoints){ep in Button{state.select(ep)}label:{Label(ep.address,systemImage:state.current==ep ? "checkmark.circle.fill":"desktopcomputer")}};Button("Добавить компьютер"){pair=true};Button("Отключить текущий",role:.destructive){state.disconnect()}}
         Section("Модели"){ForEach(state.models){m in Button{state.model=m.id}label:{VStack(alignment:.leading){Text(m.id);if let n=m.context_length ?? m.max_model_len{Text("Контекст: \(n)").font(.caption).foregroundStyle(.secondary)}}}};Text("Загрузка и остановка модели управляются в Strata.").font(.caption).foregroundStyle(.secondary)}
-        Section("Генерация"){LabeledContent("Температура",value:String(format:"%.1f",state.temperature));Slider(value:$state.temperature,in:0...2,step:0.1);Stepper("Лимит: \(state.maxTokens) токенов",value:$state.maxTokens,in:512...32768,step:512)}
+        Section {
+            DisclosureGroup("Дополнительные параметры") {
+                VStack(alignment: .leading, spacing: 8) {
+                    LabeledContent("Вариативность ответов", value: String(format: "%.1f", state.temperature))
+                    Slider(value: $state.temperature, in: 0...2, step: 0.1)
+                        .accessibilityLabel("Вариативность ответов")
+                    HStack { Text("Предсказуемее"); Spacer(); Text("Разнообразнее") }
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("Меняет случайность выбора слов, а не точность фактов или глубину рассуждения.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(.vertical, 4)
+                VStack(alignment: .leading, spacing: 8) {
+                    Stepper("Максимум ответа: \(state.maxTokens) токенов", value: $state.maxTokens, in: 512...32768, step: 512)
+                    Text("Токены — части слов. Это верхняя граница длины одного ответа, а не количество сообщений. Модель может остановиться раньше.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(.vertical, 4)
+                Button("Сбросить параметры") { state.temperature = 0.7; state.maxTokens = 4096 }
+            }
+        } header: { Text("Ответы модели") } footer: { Text("Для обычного чата менять эти параметры не нужно.") }
         Section("Внешний вид"){Picker("Тема",selection:$appearance){Text("Системная").tag("system");Text("Тёмная").tag("dark");Text("Светлая").tag("light")};Toggle("Биометрическая защита",isOn:$faceID)}
         Section("Уведомления"){Button("Разрешить уведомления"){Task{if (try? await UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound,.badge])) == true {UIApplication.shared.registerForRemoteNotifications()}}}}
         Section("Навыки"){ForEach(state.skills,id:\.self){Text($0)}}
