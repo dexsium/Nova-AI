@@ -77,7 +77,10 @@ class NovaTests(unittest.TestCase):
             with urllib.request.urlopen(urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers=h),timeout=5) as r:return json.load(r)
         with self.assertRaises(urllib.error.HTTPError) as e:req("/v1/jobs")
         self.assertEqual(e.exception.code,401)
+        with self.assertRaises(urllib.error.HTTPError) as e:req("/v1/ping")
+        self.assertEqual(e.exception.code,401)
         pair=req("/v1/pair",{"invitation":self.store.invite(),"name":"test"});token=pair["token"]
+        self.assertEqual(req("/v1/ping",token=token),{"host_id":"test"})
         body={"request_id":str(uuid.uuid4()),"mode":"code","model":"fixture","project":"p","prompt":"Read file"}
         job=req("/v1/jobs",body,token)
         self.assertEqual(req("/v1/jobs",body,token)["id"],job["id"])
@@ -136,6 +139,19 @@ class NovaTests(unittest.TestCase):
         with self.assertRaises(PermissionError):t.call("write_file",{"path":"denied.txt","content":"no"})
         self.assertFalse((self.root/"denied.txt").exists())
         with self.assertRaises(PermissionError):t.call("run_tests",{})
+    def test_relay_command_restricts_tunnel_and_keeps_host_key_checks(self):
+        from relay.tunnel import ssh_args,remote_script
+        cmd=ssh_args({"server":"203.0.113.1","port":47901},"0.0.0.0",47900)
+        self.assertIn("0.0.0.0:47901:127.0.0.1:47900",cmd)
+        self.assertIn("StrictHostKeyChecking=yes",cmd)
+        self.assertIn("ExitOnForwardFailure=yes",cmd)
+        self.assertEqual(cmd[-1],"nova-relay@203.0.113.1")
+        script=remote_script("AAAA",47901)
+        self.assertIn("AllowTcpForwarding remote",script)
+        self.assertIn('permitlisten="0.0.0.0:47901"',script)
+        self.assertIn("PasswordAuthentication no",script)
+        self.assertIn("ForceCommand /bin/false",script)
+        with self.assertRaises(ValueError):remote_script("not a key!",47901)
     def test_require_tls_for_non_loopback(self):
         class R:pass
         with self.assertRaises(ValueError):Server(("0.0.0.0",0),R())
