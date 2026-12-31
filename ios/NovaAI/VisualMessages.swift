@@ -1,5 +1,6 @@
 import SwiftUI
 import Charts
+import WebKit
 
 // Only known native components are rendered. No HTML, JavaScript or remote images.
 enum NovaBlock: Equatable {
@@ -190,10 +191,76 @@ private struct NovaQuotePanel: View {
         .onChange(of: value) { _, _ in copied = false }
     }
 }
+enum NovaHTMLDocument {
+    static func canPreview(language: String, code: String) -> Bool {
+        guard !code.isEmpty, code.utf8.count <= 512_000 else { return false }
+        let lang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["html", "htm", "xhtml"].contains(lang) { return true }
+        let prefix = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lang.isEmpty && (prefix.hasPrefix("<!doctype html") || prefix.hasPrefix("<html"))
+    }
+    // Render only the supplied markup. Inline CSS and embedded images are supported.
+    static func isolated(_ code: String) -> String {
+        """
+        <!doctype html>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none'">
+        """ + "\n" + code
+    }
+}
+private struct NovaHTMLPreview: UIViewRepresentable {
+    let html: String
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        private var initialLoad = true
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            let url = navigationAction.request.url
+            if initialLoad && navigationAction.navigationType == .other &&
+                (url?.absoluteString == "about:blank" || url?.scheme == "applewebdata") {
+                initialLoad = false
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        // Block network/file resources before any untrusted markup is loaded.
+        let rules = """
+        [{"trigger":{"url-filter":"^https?:"},"action":{"type":"block"}},{"trigger":{"url-filter":"^file:"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ftp:"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss?:"},"action":{"type":"block"}}]
+        """
+        let document = NovaHTMLDocument.isolated(html)
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "NovaOfflinePreviewV1", encodedContentRuleList: rules) { [weak view] ruleList, _ in
+            DispatchQueue.main.async {
+                guard let view else { return }
+                guard let ruleList else {
+                    view.loadHTMLString(NovaHTMLDocument.isolated("<p>Не удалось включить безопасный предпросмотр.</p>"), baseURL: nil)
+                    return
+                }
+                view.configuration.userContentController.add(ruleList)
+                view.loadHTMLString(document, baseURL: nil)
+            }
+        }
+        return view
+    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
+    }
+}
 private struct NovaCodePanel: View {
     let language: String
     let code: String
     @State private var copied = false
+    @State private var previewHTML: String?
     private var highlighted: AttributedString {
         var result = AttributedString(code)
         // Bounded lexical highlighting; plain monospaced text for larger snippets.
@@ -209,19 +276,41 @@ private struct NovaCodePanel: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(language.isEmpty ? "Код" : language.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Spacer()
+                Spacer(minLength: 4)
+                if NovaHTMLDocument.canPreview(language: language, code: code) || previewHTML != nil {
+                    Button {
+                        if previewHTML == nil { previewHTML = code } else { previewHTML = nil }
+                    } label: {
+                        Label(previewHTML == nil ? "Предпросмотр" : "Код", systemImage: previewHTML == nil ? "eye" : "chevron.left.forwardslash.chevron.right")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(NovaPalette.accent)
+                    .accessibilityIdentifier("nova.htmlPreview")
+                }
                 Button {
                     UIPasteboard.general.string = code; copied = true
                 } label: { Label(copied ? "Скопировано" : "Копировать", systemImage: copied ? "checkmark" : "doc.on.doc").font(.caption.weight(.medium)) }
                 .buttonStyle(.plain)
             }.padding(12)
             Divider()
-            ScrollView(.horizontal) {
-                Text(highlighted).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
-                    .padding(12).fixedSize(horizontal: true, vertical: false)
+            if let previewHTML {
+                NovaHTMLPreview(html: previewHTML)
+                    .frame(height: 440)
+                    .accessibilityIdentifier("nova.htmlPreview.web")
+                Text("Локальный предпросмотр · HTML и CSS")
+                    .font(.caption2).foregroundStyle(.secondary).padding(10)
+            } else {
+                ScrollView(.horizontal) {
+                    Text(highlighted).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                        .padding(12).fixedSize(horizontal: true, vertical: false)
+                }
             }
         }.background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 15))
+            .clipShape(RoundedRectangle(cornerRadius: 15))
             .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(NovaPalette.line).allowsHitTesting(false) }
+            .onChange(of: code) { _, _ in copied = false }
     }
 }
 private struct NovaTablePanel: View {
@@ -422,3 +511,4 @@ private struct NovaImagePanel: View {
         }.modifier(NovaPanel())
     }
 }
+
