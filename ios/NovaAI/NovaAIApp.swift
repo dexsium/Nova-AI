@@ -376,8 +376,11 @@ struct ChatView: View {
                 Image(systemName: "chevron.down").font(.caption.weight(.semibold))
             }
             .foregroundStyle(NovaPalette.accent)
-            .padding(.horizontal, 10).frame(minHeight: 44)
+            .padding(.horizontal, 14)
+            .frame(minWidth: 84, minHeight: 44)
+            .contentShape(Rectangle())
         }.buttonStyle(.plain)
+        .accessibilityIdentifier("nova.modelPicker")
         .accessibilityLabel("Модель и уровень рассуждения: " + ReasoningLevel.title(state.reasoningEffort))
     }
     private var composer: some View {
@@ -407,7 +410,10 @@ struct ChatView: View {
             TextField("Спроси что угодно", text: $prompt, axis: .vertical)
                 .font(.body).lineLimit(1...6)
                 .focused($composerFocused)
-                .padding(.horizontal, 5).padding(.top, 5)
+                .padding(.horizontal, 5)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+                .simultaneousGesture(TapGesture().onEnded { composerFocused = true })
                 .accessibilityIdentifier("nova.composer")
             HStack(spacing: 7) {
                 NovaIconButton(icon: "paperclip", title: "Прикрепить файл") {
@@ -415,8 +421,11 @@ struct ChatView: View {
                     importer = true
                 }
                 Rectangle().fill(NovaPalette.line).frame(width: 1, height: 23)
-                modelMenu.layoutPriority(-1)
-                Spacer(minLength: 0)
+                modelMenu
+                Color.clear
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+                    .onTapGesture { composerFocused = false }
                 if composerFocused {
                     NovaIconButton(icon: "keyboard.chevron.compact.down", title: "Скрыть клавиатуру") {
                         composerFocused = false
@@ -441,10 +450,10 @@ struct ChatView: View {
                 }.buttonStyle(.plain)
                 .disabled(!running && !canSend)
                 .accessibilityLabel(running ? "Остановить" : "Отправить")
-            }.simultaneousGesture(TapGesture().onEnded { composerFocused = false })
+            }
         }
         .padding(11)
-        .background { RoundedRectangle(cornerRadius: 23).fill(NovaPalette.surface).onTapGesture { composerFocused = false } }
+        .background { RoundedRectangle(cornerRadius: 23).fill(NovaPalette.surface) }
         .overlay { RoundedRectangle(cornerRadius: 23).strokeBorder(composerFocused ? NovaPalette.accent.opacity(0.50) : NovaPalette.line).allowsHitTesting(false) }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
