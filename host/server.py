@@ -58,7 +58,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path=="/v1/status":
                     try: models=rt.provider.models(); strata=True
                     except Exception: models=[]; strata=False
-                    return self.reply(200,{"host_id":rt.config["host_id"],"strata":strata,"models":models,"active_jobs":len(rt.cancels),"capabilities":{"chat":True,"agent":True,"model_control":False}})
+                    return self.reply(200,{"host_id":rt.config["host_id"],"strata":strata,"models":models,"active_jobs":len(rt.cancels),"internet_tools":["web_search","get_weather"] if rt.config.get("internet_enabled",True) is True else [],"capabilities":{"chat":True,"agent":True,"model_control":False}})
                 if path=="/v1/models": return self.reply(200,{"data":rt.provider.models()})
                 if path=="/v1/metrics": return self.reply(200,metrics())
                 if path=="/v1/projects": return self.reply(200,[{"id":k,"name":v["name"],"path":v["path"],"mode":v.get("mode","read_only")} for k,v in rt.config.get("projects",{}).items()])
