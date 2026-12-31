@@ -61,7 +61,16 @@ enum NovaMarkdown {
                 flush(); blocks.append(.rule); i += 1; continue
             }
             if trimmed.hasPrefix(">") {
-                flush(); blocks.append(.quote(String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces))); i += 1; continue
+                flush()
+                var quoted: [String] = []
+                while i < lines.count {
+                    let quoteLine = lines[i].trimmingCharacters(in: .whitespaces)
+                    guard quoteLine.hasPrefix(">") else { break }
+                    quoted.append(String(quoteLine.dropFirst()).trimmingCharacters(in: .whitespaces))
+                    i += 1
+                }
+                blocks.append(.quote(quoted.joined(separator: "\n")))
+                continue
             }
             if let range = trimmed.range(of: #"^(?:[-+*]|\d+[.)])\s+"#, options: .regularExpression) {
                 flush()
@@ -126,11 +135,7 @@ struct NovaRenderedMessage: View {
         case .heading(let level, let value):
             novaInline(value).font(level == 1 ? .title2.weight(.bold) : level == 2 ? .title3.weight(.semibold) : .headline)
                 .padding(.top, 4).textSelection(.enabled)
-        case .quote(let value):
-            HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 2).fill(NovaPalette.accent).frame(width: 3)
-                novaInline(value).foregroundStyle(.secondary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            }.fixedSize(horizontal: false, vertical: true).padding(10).background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 9))
+        case .quote(let value): NovaQuotePanel(value: value)
         case .bullet(let marker, let value, let depth):
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Text(marker).font(.body.weight(.medium)).foregroundStyle(.secondary).frame(minWidth: 18, alignment: .trailing)
@@ -147,6 +152,42 @@ struct NovaRenderedMessage: View {
                 NovaCodePanel(language: "JSON", code: json)
             }
         }
+    }
+}
+private struct NovaQuotePanel: View {
+    let value: String
+    @State private var copied = false
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            novaInline(value)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 8)
+            Button {
+                UIPasteboard.general.string = value
+                copied = true
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(copied ? NovaPalette.accent : .secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copied ? "Скопировано" : "Копировать цитату")
+        }
+        .padding(10)
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(NovaPalette.accent)
+                .frame(width: 3)
+                .padding(.vertical, 10)
+                .padding(.leading, 10)
+                .allowsHitTesting(false)
+        }
+        .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 9))
+        .onChange(of: value) { _, _ in copied = false }
     }
 }
 private struct NovaCodePanel: View {
