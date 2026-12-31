@@ -264,7 +264,10 @@ def _duckduckgo(query):
     return [r for r in parser.results if r["title"]][:8]
 
 def _bing(query):
-    xml=_fetch("https://www.bing.com/search",{"q":query,"format":"rss"},"application/rss+xml")
+    params={"q":query,"format":"rss"}
+    if re.search("[А-Яа-яЁё]",query):
+        params.update(setlang="ru",mkt="ru-RU")
+    xml=_fetch("https://www.bing.com/search",params,"application/rss+xml")
     # Reject DTDs/entities before parsing untrusted XML.
     if re.search(r"<!\s*(DOCTYPE|ENTITY)",xml,re.I): raise ValueError("Unsafe RSS")
     result=[]
@@ -360,6 +363,15 @@ def _yandex(query):
     def text(node): return "".join(node.itertext()).strip() if node is not None else ""
     return _valid_results([{"url":text(doc.find("url")),"title":text(doc.find("title")),"snippet":" ".join(text(p) for p in doc.findall(".//passage"))} for doc in root.findall(".//doc")[:8]])
 
+def _language_relevant(query,item):
+    # For ordinary Russian searches, reject predominantly CJK text unless the query specifically needs it.
+    # Preserve foreign-language sources for explicit translation or East Asian topics.
+    if not re.search("[А-Яа-яЁё]",query): return True
+    cjk=r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]"
+    if re.search(cjk,query) or re.search(r"(?i)\b(?:кита\w*|япон\w*|коре\w*|иероглиф\w*|тайван\w*|гонконг\w*|перевод\w*|переведи|язык\w*|baidu|zhihu)\b",query): return True
+    body=item.get("title","")+" "+item.get("snippet","")
+    return len(re.findall(cjk,body))<=max(5,len(re.findall(r"[А-Яа-яЁёA-Za-z]",body)))
+
 def search(query):
     failures=[]; sources=[]; results=[]; seen=set()
     providers=[("DuckDuckGo",_duckduckgo),("Bing",_bing)]
@@ -372,7 +384,7 @@ def search(query):
         futures=[(name,pool.submit(provider,query)) for name,provider in providers]
         for name,future in futures:
             try:
-                found=_valid_results(future.result())
+                found=[item for item in _valid_results(future.result()) if _language_relevant(query,item)]
                 if found:
                     sources.append(name)
                     for item in found:
@@ -395,6 +407,14 @@ def public_query(value):
     if not value or len(value)>300: return None
     if re.search(r"(?i)(?:api[_ -]?key|password|пароль|секретный ключ|токен доступа|authorization|bearer\s|-----BEGIN|[A-Za-z]:\\|file://|https?://(?:localhost|127\.|192\.168\.|10\.)|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\+?\d[\d ()-]{9,}\d)",value): return None
     return value
+
+def image_creation_request(prompt):
+    """Recognize direct creative image commands, not prompts, image search, diagrams or coding questions."""
+    value=" ".join(prompt.strip().split())
+    if not value: return False
+    if re.match(r"(?i)^(?:(?:а|ну|пожалуйста|давай|можешь|сможешь|слушай|так)\s*[, ]*\s*)*(?:нарисуй|нарисуйте)\b",value):
+        return not bool(re.search(r"(?i)\b(?:график\w*|диаграмм\w*|схем\w*|черт[её]ж\w*|таблиц\w*|ascii|mermaid|svg|код\w*)\b",value))
+    return bool(re.match(r"(?i)^(?:(?:а|ну|пожалуйста|давай|можешь|сможешь|слушай|так)\s*[, ]*\s*)*(?:сгенерируй|сгенерируйте|сгенерировать|создай|создайте|создать|сделай|сделайте|сделать)\s+(?:мне\s+)?(?:(?:новое|новую|красивое|красивую|реалистичное|реалистичную|фотореалистичное|фотореалистичную)\s+)?(?:изображени[ея]|картинк[уи]|картин[уы]|фотографи[юи]|фото|иллюстраци[юи]|арт|рисунок)\b",value))
 
 def simple_weather_request(prompt):
     """Recognize only self-contained city weather requests; never infer a private location."""
