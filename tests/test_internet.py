@@ -40,7 +40,10 @@ class InternetTests(unittest.TestCase):
 
     def test_search_fallback(self):
         rss='<rss><channel><item><title>News</title><link>https://example.org/</link><description>Summary</description></item></channel></rss>'
-        with patch("host.internet._fetch",side_effect=[RuntimeError("HTTP 429"),rss]):
+        def fetch(base,*args,**kwargs):
+            if "duckduckgo" in base: raise RuntimeError("HTTP 429")
+            return rss
+        with patch("host.internet._fetch",side_effect=fetch):
             result=internet.search("public news")
         self.assertEqual(result["source"],"Bing")
         self.assertEqual(result["results"][0]["title"],"News")
@@ -53,6 +56,27 @@ class InternetTests(unittest.TestCase):
         self.assertEqual(result["sources"],["DuckDuckGo","Bing"])
         self.assertEqual(len(result["results"]),2)
         self.assertEqual(result["results"][1]["engine"],"Bing")
+
+    def test_search_runs_engines_concurrently(self):
+        barrier=threading.Barrier(2)
+        def provider(query):
+            barrier.wait(timeout=2)
+            return [{"url":"https://example.org/a","title":"A"}]
+        with patch.dict("os.environ",{},clear=True), patch("host.internet._duckduckgo",side_effect=provider), patch("host.internet._bing",side_effect=provider):
+            self.assertEqual(internet.search("public topic")["sources"],["DuckDuckGo","Bing"])
+
+    def test_first_visible_chunk_is_persisted_immediately(self):
+        with tempfile.TemporaryDirectory() as d:
+            store=Store(Path(d)/"db.sqlite")
+            job,_=store.create_job({"request_id":"stream","mode":"chat","model":"fixture","prompt":"Hi"})
+            class Fake:
+                def complete(self,messages,model,tools,cancel,emit,opts):
+                    emit("reasoning_content",{"text":"thinking"})
+                    emit("content",{"text":"Hi"})
+                    assert any(e["kind"]=="content" for e in store.events(job["id"]))
+                    return {"role":"assistant","content":"Hi"}, "stop", {}
+            runtime=Runtime(store,{},Fake())
+            self.assertEqual(runtime.run(job,threading.Event()),("completed","Hi"))
 
     def test_met_weather_third_provider(self):
         data={"properties":{"timeseries":[{"time":"2026-12-31T12:00:00Z","data":{"instant":{"details":{"air_temperature":-9,"wind_speed":2,"relative_humidity":80}},"next_1_hours":{"summary":{"symbol_code":"cloudy"}}}}]}}
