@@ -4,6 +4,7 @@ import AVFoundation
 import UniformTypeIdentifiers
 import LocalAuthentication
 import UserNotifications
+import SafariServices
 
 @main struct NovaAIApp: App {
     @UIApplicationDelegateAdaptor(PushDelegate.self) var pushDelegate
@@ -13,12 +14,42 @@ import UserNotifications
         WindowGroup { RootView().environmentObject(state).preferredColorScheme(appearance=="dark" ? .dark : appearance=="light" ? .light : nil) }
     }
 }
+struct NovaBrowserPage: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
+    init?(url: URL) {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil else { return nil }
+        self.url = url
+    }
+}
+private struct NovaBrowserView: UIViewControllerRepresentable {
+    let page: NovaBrowserPage
+    let close: () -> Void
+    final class Coordinator: NSObject, SFSafariViewControllerDelegate {
+        let close: () -> Void
+        init(close: @escaping () -> Void) { self.close = close }
+        func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+            close()
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(close: close) }
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let controller = SFSafariViewController(url: page.url)
+        controller.dismissButtonStyle = .close
+        controller.delegate = context.coordinator
+        return controller
+    }
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+}
 struct RootView:View {
     @EnvironmentObject var state:NovaState
     @Environment(\.scenePhase) var phase
     @AppStorage("faceID") private var faceID=false
     @State private var unlocked=false
     @State private var historyOpen = false
+    @State private var browserPage: NovaBrowserPage?
     @GestureState private var drawerOffset: CGFloat = 0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var selection = 0
@@ -96,9 +127,18 @@ struct RootView:View {
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.26), value: historyOpen)
             }
         }
+        .environment(\.openURL, OpenURLAction { url in
+            guard let page = NovaBrowserPage(url: url) else { return .discarded }
+            browserPage = page
+            return .handled
+        })
+        .fullScreenCover(item: $browserPage) { page in
+            NovaBrowserView(page: page, close: { browserPage = nil })
+                .ignoresSafeArea()
+        }
         .onReceive(NotificationCenter.default.publisher(for:Notification.Name("NovaPushToken"))){_ in Task{await state.registerPush()}}
         .onReceive(NotificationCenter.default.publisher(for:Notification.Name("NovaPushJob"))){_ in historyOpen=false;selection=0;Task{await state.openPushJob()}}
-        .onChange(of:phase){_,value in if value == .active {Task{await state.refresh()}};if value == .background && faceID {unlocked=false}}
+        .onChange(of:phase){_,value in if value == .active {Task{await state.refresh()}};if value == .background && faceID {browserPage=nil;unlocked=false}}
         .alert("Nova AI",isPresented:Binding(get:{!state.error.isEmpty},set:{if !$0 {state.error=""}})){Button("Хорошо"){state.error=""}} message:{Text(state.error)}
     }
     private func unlock(){let context=LAContext();context.evaluatePolicy(.deviceOwnerAuthentication,localizedReason:"Открыть Nova AI"){success,_ in DispatchQueue.main.async{unlocked=success}}}
