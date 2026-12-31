@@ -164,6 +164,8 @@ struct ChatView: View {
     @State private var prompt = ""
     @State private var history = false
     @State private var importer = false
+    @State private var modelPicker = false
+    @State private var greeting = NovaGreeting.next()
     @FocusState private var composerFocused: Bool
     private struct Mode: Identifiable { let id: String; let title: String; let icon: String; init(_ id: String, _ title: String, _ icon: String) { self.id = id; self.title = title; self.icon = icon } }
     private let modes = [Mode("chat", "Чат", "bubble"), Mode("code", "Код", "chevron.left.forwardslash.chevron.right"), Mode("analysis", "Анализ", "chart.bar.xaxis"), Mode("audit", "Аудит", "checkmark.shield"), Mode("plan", "План", "list.bullet")]
@@ -185,22 +187,33 @@ struct ChatView: View {
             .toolbar(.hidden, for: .navigationBar)
             .toolbar(composerFocused ? .hidden : .visible, for: .tabBar)
             .sheet(isPresented: $history) {
-                HistoryView { chat in
+                HistoryView(choose: { chat in
                     composerFocused = false
                     history = false
                     Task { await state.open(chat) }
-                }
+                }, newChat: {
+                    history = false
+                    startNewChat()
+                }).presentationDetents([.large])
             }
+            .sheet(isPresented: $modelPicker) { ReasoningPicker().presentationDetents([.large]) }
             .fileImporter(isPresented: $importer, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result { for url in urls { state.addFile(url) } }
             }
+            .onAppear { if state.messages.isEmpty { greeting = NovaGreeting.next(excluding: greeting) } }
             .onDisappear { composerFocused = false }
             .onChange(of: state.activeChat) { _, _ in composerFocused = false }
         }
     }
+    private func startNewChat() {
+        composerFocused = false
+        prompt = ""
+        greeting = NovaGreeting.next(excluding: greeting)
+        state.newChat()
+    }
     private var header: some View {
         HStack(spacing: 10) {
-            NovaIconButton(icon: "clock.arrow.circlepath", title: "История чатов") {
+            NovaIconButton(icon: "sidebar.left", title: "История чатов") {
                 composerFocused = false
                 history = true
             }
@@ -213,9 +226,7 @@ struct ChatView: View {
             }
             Spacer(minLength: 4)
             NovaIconButton(icon: "square.and.pencil", title: "Новый чат") {
-                composerFocused = false
-                prompt = ""
-                state.newChat()
+                startNewChat()
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
@@ -311,11 +322,9 @@ struct ChatView: View {
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 14) {
             NovaMark(size: 64).onTapGesture { composerFocused = false }
-            Text("Что создадим\nсегодня?")
+            Text(greeting)
                 .font(.system(.largeTitle, design: .default, weight: .semibold))
                 .fixedSize(horizontal: false, vertical: true).onTapGesture { composerFocused = false }
-            Text("Задайте вопрос или начните работу с проектом на вашем компьютере.")
-                .font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             VStack(spacing: 8) {
                 suggestion("Написать код", icon: "chevron.left.forwardslash.chevron.right", draft: "Помоги написать код: ")
                 suggestion("Разобраться в задаче", icon: "lightbulb", draft: "Помоги разобраться в задаче: ")
@@ -338,43 +347,45 @@ struct ChatView: View {
         }.buttonStyle(.plain)
     }
     private var modelMenu: some View {
-        Menu {
-            ForEach(state.models) { model in
-                Button { state.model = model.id } label: {
-                    if state.model == model.id { Label(model.id, systemImage: "checkmark") }
-                    else { Text(model.id) }
-                }
-            }
+        Button {
+            composerFocused = false
+            modelPicker = true
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "cpu")
-                Text(state.model.isEmpty ? "Модель" : state.model).lineLimit(1).truncationMode(.middle)
-                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
-            }.font(.caption.weight(.medium))
-            .padding(.horizontal, 9).padding(.vertical, 8)
-            .background(NovaPalette.canvas, in: Capsule())
-        }.disabled(state.models.isEmpty)
-        .accessibilityLabel("Модель: " + state.model)
+            HStack(spacing: 7) {
+                Image(systemName: "brain")
+                    .foregroundStyle(NovaPalette.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ReasoningLevel.title(state.reasoningEffort)).font(.caption.weight(.semibold))
+                    Text(state.model.isEmpty ? "Выбрать модель" : state.model)
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(NovaPalette.canvas, in: RoundedRectangle(cornerRadius: 13))
+        }.buttonStyle(.plain)
+        .accessibilityLabel("Модель и уровень рассуждения")
     }
     private var modeMenu: some View {
         Menu {
-            ForEach(modes) { item in
-                Button { state.mode = item.id } label: { Label(item.title, systemImage: state.mode == item.id ? "checkmark" : item.icon) }
+            Section("Инструменты проекта") {
+                ForEach(modes) { item in
+                    Button { state.mode = item.id; if item.id == "chat" { state.project = nil } } label: {
+                        Label(item.id == "chat" ? "Без проекта" : item.title, systemImage: state.mode == item.id ? "checkmark" : item.icon)
+                    }
+                }
             }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: modes.first(where: { $0.id == state.mode })?.icon ?? "bubble")
-                Text(modes.first(where: { $0.id == state.mode })?.title ?? "Чат")
-                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
-            }.font(.caption.weight(.medium))
-            .padding(.horizontal, 9).padding(.vertical, 8)
-            .background(NovaPalette.canvas, in: Capsule())
-        }.accessibilityLabel("Режим работы")
+            Image(systemName: state.mode == "chat" ? "slider.horizontal.3" : (modes.first(where: { $0.id == state.mode })?.icon ?? "folder"))
+                .font(.system(size: 19, weight: .medium))
+                .foregroundStyle(state.mode == "chat" ? Color.primary : NovaPalette.accent)
+                .frame(width: 38, height: 44)
+        }.accessibilityLabel("Инструменты проекта")
     }
     private var composer: some View {
         VStack(alignment: .leading, spacing: 10) {
             if state.mode != "chat" {
-                Picker("Проект", selection: $state.project) {
+                Picker((modes.first(where: { $0.id == state.mode })?.title ?? "Проект") + " · проект", selection: $state.project) {
                     Text("Выберите проект").tag(String?.none)
                     ForEach(state.projects) { Text($0.name).tag(Optional($0.id)) }
                 }.pickerStyle(.menu).font(.subheadline)
@@ -393,7 +404,7 @@ struct ChatView: View {
                     }
                 }.simultaneousGesture(TapGesture().onEnded { composerFocused = false })
             }
-            TextField("Сообщение Nova AI", text: $prompt, axis: .vertical)
+            TextField("Спроси что угодно", text: $prompt, axis: .vertical)
                 .font(.body).lineLimit(1...6)
                 .focused($composerFocused)
                 .padding(.horizontal, 5).padding(.top, 5)
@@ -478,22 +489,185 @@ struct MessageView: View {
         }
     }
 }
-struct HistoryView:View {
-    @EnvironmentObject var state:NovaState
-    @State private var query=""
-    @State private var archived=false
-    @State private var rename:Chat?
-    @State private var title=""
-    let choose:(Chat)->Void
-    var body:some View{NavigationStack{List{
-        Toggle("Архив",isOn:$archived)
-        ForEach(state.chats.filter{($0.archived==1)==archived && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query))}){chat in
-            Button{choose(chat)}label:{VStack(alignment:.leading){Label(chat.title,systemImage:chat.pinned==1 ? "pin.fill":"bubble.left");Text(chat.model).font(.caption).foregroundStyle(.secondary)}}
-            .swipeActions{Button(chat.archived==1 ? "Вернуть":"Архив"){Task{await state.updateChat(chat.id,fields:["archived":chat.archived==0])}}.tint(.gray)}
-            .swipeActions(edge:.leading){Button(chat.pinned==1 ? "Открепить":"Закрепить"){Task{await state.updateChat(chat.id,fields:["pinned":chat.pinned==0])}}.tint(NovaPalette.accent)}
-            .contextMenu{Button("Переименовать"){rename=chat;title=chat.title}}
+private enum NovaGreeting {
+    static let lines = [
+        "Большие идеи начинаются с простого вопроса.",
+        "Что сегодня стоит узнать?",
+        "Любопытство — начало любого открытия.",
+        "Давай разберёмся в том, что важно.",
+        "Хорошая идея ждёт своего вопроса.",
+        "Маленький шаг может изменить многое.",
+        "От вопроса до решения — один разговор.",
+        "Сегодня отличный день, чтобы создать что-то новое.",
+        "Сложное становится проще, когда делишь его на части."
+    ]
+    static func next(excluding previous: String? = nil) -> String {
+        lines.filter { $0 != previous }.randomElement() ?? lines[0]
+    }
+}
+private enum ReasoningLevel: String, CaseIterable, Identifiable {
+    case auto, low, medium, high
+    var id: String { rawValue }
+    var name: String {
+        switch self { case .auto: "Авто"; case .low: "Быстро"; case .medium: "Сбалансированно"; case .high: "Глубоко" }
+    }
+    var detail: String {
+        switch self {
+        case .auto: "Настройки модели по умолчанию"
+        case .low: "Для простых вопросов"
+        case .medium: "Для задач с несколькими шагами"
+        case .high: "Для сложных задач и программирования"
         }
-    }.searchable(text:$query).navigationTitle("История").refreshable{await state.refresh()}.alert("Переименовать",isPresented:Binding(get:{rename != nil},set:{if !$0{rename=nil}})){TextField("Название",text:$title);Button("Сохранить"){if let rename{Task{await state.updateChat(rename.id,fields:["title":title])}};rename=nil};Button("Отмена",role:.cancel){rename=nil}}}}
+    }
+    var icon: String {
+        switch self { case .auto: "sparkle"; case .low: "bolt"; case .medium: "brain"; case .high: "brain.head.profile" }
+    }
+    static func title(_ value: String) -> String { Self(rawValue: value)?.name ?? "Авто" }
+}
+private struct ReasoningPicker: View {
+    @EnvironmentObject var state: NovaState
+    @Environment(\.dismiss) var dismiss
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Модель") {
+                    if state.models.isEmpty {
+                        Text("Нет доступных моделей").foregroundStyle(.secondary)
+                    }
+                    ForEach(state.models) { model in
+                        Button {
+                            state.model = model.id
+                        } label: {
+                            HStack {
+                                Image(systemName: "cpu").foregroundStyle(NovaPalette.accent)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(model.id).font(.subheadline.weight(.medium))
+                                    if let context = model.context_length ?? model.max_model_len {
+                                        Text("Контекст: \(context) токенов").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if state.model == model.id { Image(systemName: "checkmark.circle.fill").foregroundStyle(NovaPalette.accent) }
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+                Section {
+                    ForEach(ReasoningLevel.allCases) { level in
+                        Button {
+                            state.reasoningEffort = level.rawValue
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: level.icon).frame(width: 26).foregroundStyle(NovaPalette.accent)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(level.name).font(.body.weight(.medium))
+                                    Text(level.detail).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if state.reasoningEffort == level.rawValue { Image(systemName: "checkmark.circle.fill").foregroundStyle(NovaPalette.accent) }
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                } header: { Text("Уровень рассуждения") }
+                footer: { Text("Действие уровня зависит от поддержки выбранной модели и версии Strata. «Авто» не переопределяет настройки сервера.") }
+            }
+            .scrollContentBackground(.hidden).background(NovaPalette.canvas)
+            .navigationTitle("Модель и рассуждение")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+        }
+    }
+}
+struct HistoryView: View {
+    @EnvironmentObject var state: NovaState
+    @Environment(\.dismiss) var dismiss
+    @State private var query = ""
+    @State private var archived = false
+    @State private var rename: Chat?
+    @State private var title = ""
+    let choose: (Chat) -> Void
+    let newChat: () -> Void
+    private var filtered: [Chat] {
+        state.chats.filter { ($0.archived == 1) == archived && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)) }
+            .sorted { $0.updated > $1.updated }
+    }
+    private func dateGroup(_ chat: Chat) -> String {
+        let calendar = Calendar.current
+        let date = Date(timeIntervalSince1970: chat.updated)
+        if chat.pinned == 1 { return "Закреплённые" }
+        if calendar.isDateInToday(date) { return "Сегодня" }
+        if calendar.isDateInYesterday(date) { return "Вчера" }
+        if let cutoff = calendar.date(byAdding: .day, value: -7, to: calendar.startOfDay(for: Date())), date >= cutoff { return "Последние 7 дней" }
+        return "Ранее"
+    }
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button(action: newChat) {
+                        HStack(spacing: 12) {
+                            NovaMark(size: 35)
+                            Text("Новый диалог").font(.headline)
+                            Spacer()
+                            Image(systemName: "plus").foregroundStyle(NovaPalette.accent)
+                        }.padding(.vertical, 5)
+                    }.buttonStyle(.plain)
+                    Button { archived.toggle() } label: {
+                        Label(archived ? "Все диалоги" : "Архив", systemImage: archived ? "bubble.left.and.bubble.right" : "archivebox")
+                            .font(.subheadline.weight(.medium))
+                    }.buttonStyle(.plain)
+                }
+                ForEach(["Закреплённые", "Сегодня", "Вчера", "Последние 7 дней", "Ранее"], id: \.self) { group in
+                    let chats = filtered.filter { dateGroup($0) == group }
+                    if !chats.isEmpty {
+                        Section(group) {
+                            ForEach(chats) { chat in row(chat) }
+                        }
+                    }
+                }
+                if filtered.isEmpty {
+                    ContentUnavailableView(query.isEmpty ? (archived ? "Архив пуст" : "Нет диалогов") : "Ничего не найдено", systemImage: query.isEmpty ? "bubble.left" : "magnifyingglass")
+                        .listRowBackground(Color.clear)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden).background(NovaPalette.canvas)
+            .scrollDismissesKeyboard(.immediately)
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Поиск диалогов")
+            .navigationTitle(archived ? "Архив" : "Диалоги")
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Готово") { dismiss() } } }
+            .refreshable { await state.refresh() }
+            .alert("Переименовать диалог", isPresented: Binding(get: { rename != nil }, set: { if !$0 { rename = nil } })) {
+                TextField("Название", text: $title)
+                Button("Сохранить") {
+                    if let chat = rename, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Task { await state.updateChat(chat.id, fields: ["title": title]) }
+                    }
+                    rename = nil
+                }
+                Button("Отмена", role: .cancel) { rename = nil }
+            }
+        }
+    }
+    private func row(_ chat: Chat) -> some View {
+        Button { choose(chat) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: chat.pinned == 1 ? "pin.fill" : "bubble.left")
+                    .font(.subheadline).foregroundStyle(.secondary).frame(width: 23)
+                Text(chat.title.isEmpty ? "Новый диалог" : chat.title).font(.body).lineLimit(2)
+                Spacer(minLength: 4)
+                if state.activeChat == chat.id { Image(systemName: "checkmark").foregroundStyle(NovaPalette.accent) }
+            }.padding(.vertical, 5).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        .listRowBackground(state.activeChat == chat.id ? NovaPalette.accent.opacity(0.10) : NovaPalette.surface)
+        .swipeActions { Button(chat.archived == 1 ? "Вернуть" : "Архив") { Task { await state.updateChat(chat.id, fields: ["archived": chat.archived == 0]) } }.tint(.gray) }
+        .swipeActions(edge: .leading) { Button(chat.pinned == 1 ? "Открепить" : "Закрепить") { Task { await state.updateChat(chat.id, fields: ["pinned": chat.pinned == 0]) } }.tint(NovaPalette.accent) }
+        .contextMenu {
+            Button { rename = chat; title = chat.title } label: { Label("Переименовать", systemImage: "pencil") }
+            Button { Task { await state.updateChat(chat.id, fields: ["pinned": chat.pinned == 0]) } } label: { Label(chat.pinned == 1 ? "Открепить" : "Закрепить", systemImage: "pin") }
+            Button { Task { await state.updateChat(chat.id, fields: ["archived": chat.archived == 0]) } } label: { Label(chat.archived == 1 ? "Вернуть" : "В архив", systemImage: "archivebox") }
+        }
+    }
 }
 func statusTitle(_ s:String)->String{["queued":"В очереди","running":"Выполняется","waiting":"Ожидает подтверждения","completed":"Завершено","needs_review":"Нужна проверка","failed":"Ошибка","cancelled":"Остановлено","interrupted":"Прервано","length":"Лимит ответа"][s] ?? s}
 struct AgentLog:View {
