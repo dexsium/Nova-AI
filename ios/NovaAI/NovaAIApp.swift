@@ -29,7 +29,7 @@ struct RootView:View {
                     JobsView().tabItem {Label("Задания",systemImage:"list.bullet.rectangle")}
                     ComputerView().tabItem {Label("Компьютер",systemImage:"desktopcomputer")}
                     SettingsView().tabItem {Label("Настройки",systemImage:"gearshape")}
-                }.tint(.cyan)
+                }.tint(NovaPalette.accent)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for:Notification.Name("NovaPushToken"))){_ in Task{await state.registerPush()}}
@@ -45,22 +45,24 @@ struct PairView:View {
     @State private var invitation=""
     @State private var pasted=""
     @State private var scanning=false
+    private enum PairField: Hashable { case address, invitation, pasted }
+    @FocusState private var pairFocused: PairField?
     var body:some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment:.leading,spacing:22){
-                    Image(systemName:"sparkles.rectangle.stack").font(.system(size:58,weight:.thin)).foregroundStyle(.cyan)
+                    Image(systemName:"sparkles.rectangle.stack").font(.system(size:58,weight:.thin)).foregroundStyle(NovaPalette.accent)
                     Text("Ваш ИИ,\nваш компьютер").font(.system(.largeTitle,design:.rounded,weight:.bold))
                     Text("Подключите Nova AI Host, чтобы общаться с локальной моделью и управлять проектами.").foregroundStyle(.secondary)
-                    Button {scanning=true} label:{Label("Сканировать QR-код",systemImage:"qrcode.viewfinder").frame(maxWidth:.infinity)}.buttonStyle(.borderedProminent).tint(.cyan)
-                    TextField("HTTPS-адрес Host",text:$address).textContentType(.URL).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().padding(12).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
-                    SecureField("Одноразовое приглашение",text:$invitation).padding(12).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
-                    Button("Подключить"){Task{await state.pair(address:address,invitation:invitation)}}.buttonStyle(.bordered).disabled(address.isEmpty || invitation.isEmpty || state.busy)
-                    TextField("Или вставьте JSON приглашения",text:$pasted,axis:.vertical).padding(12).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
-                    Button("Импортировать приглашение"){parse(pasted)}.disabled(pasted.isEmpty)
+                    Button {pairFocused=nil;scanning=true} label:{Label("Сканировать QR-код",systemImage:"qrcode.viewfinder").frame(maxWidth:.infinity)}.buttonStyle(.borderedProminent).tint(NovaPalette.accent)
+                    TextField("HTTPS-адрес Host",text:$address).focused($pairFocused, equals: .address).textContentType(.URL).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().padding(12).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
+                    SecureField("Одноразовое приглашение",text:$invitation).focused($pairFocused, equals: .invitation).padding(12).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
+                    Button("Подключить"){pairFocused=nil;Task{await state.pair(address:address,invitation:invitation)}}.buttonStyle(.bordered).disabled(address.isEmpty || invitation.isEmpty || state.busy)
+                    TextField("Или вставьте JSON приглашения",text:$pasted,axis:.vertical).focused($pairFocused, equals: .pasted).padding(12).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
+                    Button("Импортировать приглашение"){pairFocused=nil;parse(pasted)}.disabled(pasted.isEmpty)
                     if state.busy{ProgressView()}
                 }.padding(24)
-            }.navigationTitle("Nova AI").sheet(isPresented:$scanning){QRScanner{value in scanning=false;parse(value)}}
+            }.scrollDismissesKeyboard(.immediately).navigationTitle("Nova AI").toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Готово") { pairFocused=nil } } }.sheet(isPresented:$scanning){QRScanner{value in scanning=false;parse(value)}}
         }
     }
     private func parse(_ value:String){do{let invite=try JSONDecoder().decode(Invitation.self,from:Data(value.utf8));Task{await state.pair(invite)}}catch{state.error="Некорректное приглашение"}}
@@ -82,63 +84,396 @@ final class QRController:UIViewController,AVCaptureMetadataOutputObjectsDelegate
     override func viewDidDisappear(_ animated:Bool){super.viewDidDisappear(animated);session.stopRunning()}
     func metadataOutput(_ output:AVCaptureMetadataOutput,didOutput metadataObjects:[AVMetadataObject],from connection:AVCaptureConnection){if let code=metadataObjects.first as? AVMetadataMachineReadableCodeObject,let value=code.stringValue,let result{self.result=nil;session.stopRunning();result(value)}}
 }
-struct ChatView:View {
-    @EnvironmentObject var state:NovaState
-    @State private var prompt=""
-    @State private var history=false
-    @State private var importer=false
-    var body:some View {
-        NavigationStack {
-            VStack(spacing:0){
-                HStack {
-                    Circle().fill(state.connected ? .green : .orange).frame(width:8,height:8)
-                    Text(state.connected ? (state.strata ? "Strata подключена":"Strata недоступна"):"Нет соединения").font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Menu {ForEach(state.models){m in Button(m.id){state.model=m.id}}} label:{Label(state.model.isEmpty ? "Модель":state.model,systemImage:"chevron.down").font(.caption).lineLimit(1)}
-                }.padding(.horizontal).padding(.vertical,10)
-                Divider()
-                ScrollViewReader{proxy in ScrollView {LazyVStack(alignment:.leading,spacing:16){
-                    if state.messages.isEmpty && state.events.isEmpty {VStack(alignment:.leading,spacing:12){Text("Чем займёмся?").font(.largeTitle.bold());Text("Задайте вопрос или поручите работу над проектом.").foregroundStyle(.secondary)}.frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,50)}
-                    ForEach(state.messages){message in MessageView(message:message)}
-                    if let job=state.activeJob {
-                        if !job.terminal{ProgressView().controlSize(.small)}
-                        AgentLog(events:state.events,showContent:!job.terminal)
-                        if job.terminal{Text(statusTitle(job.status)).font(.caption.bold()).foregroundStyle(.secondary)}
-                    }
-                    ForEach(state.approvals){a in ApprovalView(approval:a)}
-                    Color.clear.frame(height:1).id("end")
-                }.padding()}.onChange(of:state.events.count){_,_ in if state.events.count%8==0 {proxy.scrollTo("end",anchor:.bottom)}}.onChange(of:state.messages.count){_,_ in proxy.scrollTo("end",anchor:.bottom)}}
-                VStack(spacing:10){
-                    HStack{
-                        Picker("Режим",selection:$state.mode){Text("Чат").tag("chat");Text("Код").tag("code");Text("Анализ").tag("analysis");Text("Аудит").tag("audit");Text("План").tag("plan")}.pickerStyle(.menu)
-                        if state.mode != "chat" {Picker("Проект",selection:$state.project){Text("Выбрать проект").tag(String?.none);ForEach(state.projects){Text($0.name).tag(Optional($0.id))}}}
-                        Spacer()
-                    }
-                    if !state.attachments.isEmpty {ScrollView(.horizontal){HStack{ForEach(state.attachments){a in Button{state.attachments.removeAll{$0.id==a.id}}label:{Label(a.name,systemImage:"xmark.circle").font(.caption)}}}}}
-                    HStack(alignment:.bottom){
-                        Button{importer=true}label:{Image(systemName:"paperclip").font(.title2)}
-                        TextField("Сообщение",text:$prompt,axis:.vertical).lineLimit(1...6)
-                        if let job=state.activeJob,!job.terminal {Button{Task{await state.stop(job.id)}}label:{Image(systemName:"stop.circle.fill").font(.title)}}
-                        else {Button{let text=prompt;prompt="";Task{await state.send(text)}}label:{Image(systemName:"arrow.up.circle.fill").font(.title)}.disabled(prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || state.busy || !state.connected)}
-                    }.padding(12).background(.regularMaterial,in:RoundedRectangle(cornerRadius:22))
-                }.padding().background(.bar)
-            }.navigationTitle("Nova AI").navigationBarTitleDisplayMode(.inline).toolbar{
-                ToolbarItem(placement:.topBarLeading){Button{history=true}label:{Image(systemName:"line.3.horizontal")}}
-                ToolbarItem(placement:.topBarTrailing){Button{state.newChat()}label:{Image(systemName:"square.and.pencil")}}
-            }.sheet(isPresented:$history){HistoryView{chat in history=false;Task{await state.open(chat)}}}
-            .fileImporter(isPresented:$importer,allowedContentTypes:[.data],allowsMultipleSelection:true){result in if case .success(let urls)=result{for url in urls{state.addFile(url)}}}
-        }
+// Nova AI visual language: neutral surfaces, indigo accent, native typography.
+private enum NovaPalette {
+    static let accent = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark ? UIColor(red: 0.71, green: 0.72, blue: 1, alpha: 1) : UIColor(red: 0.31, green: 0.32, blue: 0.65, alpha: 1)
+    })
+    static let canvas = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark ? UIColor(red: 0.065, green: 0.069, blue: 0.082, alpha: 1) : UIColor(red: 0.98, green: 0.98, blue: 0.99, alpha: 1)
+    })
+    static let surface = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark ? UIColor(red: 0.13, green: 0.14, blue: 0.17, alpha: 1) : .white
+    })
+    static let line = Color.primary.opacity(0.10)
+}
+private struct NovaMark: View {
+    var size: CGFloat = 40
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.28)
+                .fill(NovaPalette.accent.opacity(0.15))
+            Image(systemName: "sparkle")
+                .font(.system(size: size * 0.51, weight: .semibold))
+                .foregroundStyle(NovaPalette.accent)
+        }.frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
-struct MessageView:View {
-    let message:Message
-    var body:some View {
-        VStack(alignment:.leading,spacing:8){
-            Text(message.role=="user" ? "Вы":"Nova AI").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            if let value=try? AttributedString(markdown:message.content,options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace)){Text(value).textSelection(.enabled)}
-            else{Text(message.content).textSelection(.enabled)}
-            HStack{Button {UIPasteboard.general.string=message.content}label:{Image(systemName:"doc.on.doc").font(.caption)};ShareLink(item:message.content){Image(systemName:"square.and.arrow.up").font(.caption)}}
-        }.padding(14).frame(maxWidth:.infinity,alignment:.leading).background(message.role=="user" ? Color.cyan.opacity(0.09):Color.clear,in:RoundedRectangle(cornerRadius:16))
+private struct NovaIconButton: View {
+    let icon: String
+    let title: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 19, weight: .medium))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+}
+private struct NovaActivity: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let title: String
+    let detail: String
+    let active: Bool
+    var body: some View {
+        HStack(spacing: 12) {
+            NovaMark(size: 36)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            if active {
+                TimelineView(.animation(minimumInterval: 0.18, paused: reduceMotion)) { context in
+                    let step = Int(context.date.timeIntervalSinceReferenceDate * 5) % 3
+                    HStack(spacing: 4) {
+                        ForEach(0..<3) { index in
+                            Circle().fill(NovaPalette.accent)
+                                .frame(width: 6, height: 6)
+                                .opacity(reduceMotion || step == index ? 1 : 0.25)
+                                .scaleEffect(reduceMotion || step == index ? 1 : 0.78)
+                        }
+                    }
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: step)
+                    .accessibilityHidden(true)
+                }
+            }
+        }
+        .padding(12)
+        .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 16))
+        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(NovaPalette.line) }
+        .accessibilityElement(children: .combine)
+    }
+}
+struct ChatView: View {
+    @EnvironmentObject var state: NovaState
+    @State private var prompt = ""
+    @State private var history = false
+    @State private var importer = false
+    @FocusState private var composerFocused: Bool
+    private struct Mode: Identifiable { let id: String; let title: String; let icon: String; init(_ id: String, _ title: String, _ icon: String) { self.id = id; self.title = title; self.icon = icon } }
+    private let modes = [Mode("chat", "Чат", "bubble"), Mode("code", "Код", "chevron.left.forwardslash.chevron.right"), Mode("analysis", "Анализ", "chart.bar.xaxis"), Mode("audit", "Аудит", "checkmark.shield"), Mode("plan", "План", "list.bullet")]
+    private var running: Bool { state.activeJob.map { !$0.terminal } ?? false }
+    private var canSend: Bool {
+        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.busy && state.connected && !state.model.isEmpty && (state.mode == "chat" || state.project != nil)
+    }
+    private var connection: String {
+        state.connected ? (state.strata ? "Host и Strata в сети" : "Host в сети · Strata недоступна") : "Нет соединения"
+    }
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                header
+                transcript
+                composer
+            }
+            .background(NovaPalette.canvas)
+            .toolbar(.hidden, for: .navigationBar)
+            .toolbar(composerFocused ? .hidden : .visible, for: .tabBar)
+            .sheet(isPresented: $history) {
+                HistoryView { chat in
+                    composerFocused = false
+                    history = false
+                    Task { await state.open(chat) }
+                }
+            }
+            .fileImporter(isPresented: $importer, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
+                if case .success(let urls) = result { for url in urls { state.addFile(url) } }
+            }
+            .onDisappear { composerFocused = false }
+            .onChange(of: state.activeChat) { _, _ in composerFocused = false }
+        }
+    }
+    private var header: some View {
+        HStack(spacing: 10) {
+            NovaIconButton(icon: "clock.arrow.circlepath", title: "История чатов") {
+                composerFocused = false
+                history = true
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("Nova AI").font(.system(size: 20, weight: .semibold))
+                    Circle().fill(state.connected ? Color.green : Color.orange).frame(width: 7, height: 7)
+                }
+                Text(connection).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            NovaIconButton(icon: "square.and.pencil", title: "Новый чат") {
+                composerFocused = false
+                prompt = ""
+                state.newChat()
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .overlay(alignment: .bottom) { Rectangle().fill(NovaPalette.line).frame(height: 1) }
+    }
+    private var transcript: some View {
+        ScrollViewReader { proxy in
+            GeometryReader { geo in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 24) {
+                        if state.messages.isEmpty && state.events.isEmpty && state.activeJob == nil && !state.busy {
+                            welcome.frame(minHeight: max(210, geo.size.height - 44))
+                        }
+                        ForEach(state.messages) { message in
+                            MessageView(message: message).simultaneousGesture(TapGesture().onEnded { composerFocused = false })
+                        }
+                        if state.busy && !running { NovaActivity(title: "Отправляю запрос…", detail: "Ожидаю подтверждения от Host", active: true) }
+                        if let job = state.activeJob {
+                            if !job.terminal {
+                                NovaActivity(title: activityTitle(job), detail: activityDetail(job), active: state.connected && liveStatus(job) != "waiting" && !state.approvals.contains(where: { $0.job == job.id }) && state.events.last?.kind != "error")
+                                let content = state.events.filter { $0.kind == "content" }.map { $0.text }.joined()
+                                if !content.isEmpty {
+                                    NovaMessageText(content: content).simultaneousGesture(TapGesture().onEnded { composerFocused = false })
+                                }
+                            }
+                            if state.events.contains(where: { $0.kind != "content" }) {
+                                DisclosureGroup {
+                                    AgentLog(events: state.events, showContent: false)
+                                } label: {
+                                    Label("Ход работы", systemImage: "list.bullet.rectangle")
+                                        .font(.subheadline.weight(.medium))
+                                }
+                                .padding(14).background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 16))
+                                .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(NovaPalette.line) }
+                            }
+                            if job.terminal {
+                                Label(statusTitle(job.status), systemImage: job.status == "completed" ? "checkmark.circle" : "info.circle")
+                                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                            }
+                        }
+                        ForEach(state.approvals) { approval in ApprovalView(approval: approval) }
+                        Color.clear.frame(height: 1).id("end")
+                    }
+                    .frame(maxWidth: 700)
+                    .padding(.horizontal, 20).padding(.vertical, 20)
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .scrollDismissesKeyboard(.immediately)
+                .background(NovaPalette.canvas.onTapGesture { composerFocused = false })
+                .onChange(of: state.messages.count) { _, _ in
+                    if !composerFocused { proxy.scrollTo("end", anchor: .bottom) }
+                }
+                .onChange(of: state.events.count) { _, count in
+                    if !composerFocused && count % 8 == 0 { proxy.scrollTo("end", anchor: .bottom) }
+                }
+                .onChange(of: state.activeChat) { _, _ in
+                    proxy.scrollTo("end", anchor: .bottom)
+                }
+            }
+        }
+    }
+    private func liveStatus(_ job: Job) -> String {
+        state.events.last(where: { $0.kind == "status" })?.payload["status"]?.string ?? job.status
+    }
+    private func activityTitle(_ job: Job) -> String {
+        if !state.connected { return "Связь прервана" }
+        if liveStatus(job) == "waiting" || state.approvals.contains(where: { $0.job == job.id }) { return "Ожидаю разрешения" }
+        if liveStatus(job) == "queued" { return "В очереди" }
+        guard let last = state.events.last else { return "Ожидаю модель…" }
+        switch last.kind {
+        case "reasoning_content": return "Думаю…"
+        case "content": return "Пишу ответ…"
+        case "tool_start": return "Выполняю инструмент…"
+        case "tool_result": return "Обрабатываю результат…"
+        case "plan": return "Составляю план…"
+        case "approval": return "Ожидаю разрешения"
+        case "summary": return "Подвожу итог…"
+        case "status": return liveStatus(job) == "running" ? "Ожидаю модель…" : statusTitle(liveStatus(job))
+        case "error": return "Host сообщил об ошибке"
+        default: return "Задача выполняется…"
+        }
+    }
+    private func activityDetail(_ job: Job) -> String {
+        if !state.connected { return "Пытаюсь восстановить соединение с Host" }
+        if liveStatus(job) == "waiting" || state.approvals.contains(where: { $0.job == job.id }) { return "Проверьте запрос на подтверждение ниже" }
+        if let event = state.events.last {
+            return "Последнее событие: " + Date(timeIntervalSince1970: event.created).formatted(date: .omitted, time: .standard)
+        }
+        return "Запрос принят Host"
+    }
+    private var welcome: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            NovaMark(size: 64).onTapGesture { composerFocused = false }
+            Text("Что создадим\nсегодня?")
+                .font(.system(.largeTitle, design: .default, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true).onTapGesture { composerFocused = false }
+            Text("Задайте вопрос или начните работу с проектом на вашем компьютере.")
+                .font(.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 8) {
+                suggestion("Написать код", icon: "chevron.left.forwardslash.chevron.right", draft: "Помоги написать код: ")
+                suggestion("Разобраться в задаче", icon: "lightbulb", draft: "Помоги разобраться в задаче: ")
+            }.padding(.top, 8)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private func suggestion(_ title: String, icon: String, draft: String) -> some View {
+        Button {
+            prompt = draft
+            composerFocused = true
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon).foregroundStyle(NovaPalette.accent).frame(width: 24)
+                Text(title).font(.subheadline.weight(.medium))
+                Spacer()
+                Image(systemName: "arrow.up.left").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .padding(14).background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 16))
+            .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(NovaPalette.line) }
+        }.buttonStyle(.plain)
+    }
+    private var modelMenu: some View {
+        Menu {
+            ForEach(state.models) { model in
+                Button { state.model = model.id } label: {
+                    if state.model == model.id { Label(model.id, systemImage: "checkmark") }
+                    else { Text(model.id) }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "cpu")
+                Text(state.model.isEmpty ? "Модель" : state.model).lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+            }.font(.caption.weight(.medium))
+            .padding(.horizontal, 9).padding(.vertical, 8)
+            .background(NovaPalette.canvas, in: Capsule())
+        }.disabled(state.models.isEmpty)
+        .accessibilityLabel("Модель: " + state.model)
+    }
+    private var modeMenu: some View {
+        Menu {
+            ForEach(modes) { item in
+                Button { state.mode = item.id } label: { Label(item.title, systemImage: state.mode == item.id ? "checkmark" : item.icon) }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: modes.first(where: { $0.id == state.mode })?.icon ?? "bubble")
+                Text(modes.first(where: { $0.id == state.mode })?.title ?? "Чат")
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+            }.font(.caption.weight(.medium))
+            .padding(.horizontal, 9).padding(.vertical, 8)
+            .background(NovaPalette.canvas, in: Capsule())
+        }.accessibilityLabel("Режим работы")
+    }
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if state.mode != "chat" {
+                Picker("Проект", selection: $state.project) {
+                    Text("Выберите проект").tag(String?.none)
+                    ForEach(state.projects) { Text($0.name).tag(Optional($0.id)) }
+                }.pickerStyle(.menu).font(.subheadline)
+            }
+            if !state.attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(state.attachments) { attachment in
+                            Button { state.attachments.removeAll { $0.id == attachment.id } } label: {
+                                Label(attachment.name, systemImage: "xmark.circle.fill")
+                                    .font(.caption).lineLimit(1).padding(8)
+                                    .background(NovaPalette.canvas, in: Capsule())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            TextField("Сообщение Nova AI", text: $prompt, axis: .vertical)
+                .font(.body).lineLimit(1...6)
+                .focused($composerFocused)
+                .padding(.horizontal, 5).padding(.top, 5)
+                .accessibilityIdentifier("nova.composer")
+            HStack(spacing: 7) {
+                NovaIconButton(icon: "paperclip", title: "Прикрепить файл") {
+                    composerFocused = false
+                    importer = true
+                }
+                modeMenu
+                modelMenu.layoutPriority(-1)
+                Spacer(minLength: 0)
+                if composerFocused {
+                    NovaIconButton(icon: "keyboard.chevron.compact.down", title: "Скрыть клавиатуру") {
+                        composerFocused = false
+                    }.accessibilityIdentifier("nova.hideKeyboard")
+                }
+                Button {
+                    if let job = state.activeJob, !job.terminal {
+                        composerFocused = false
+                        Task { await state.stop(job.id) }
+                    } else if canSend {
+                        let text = prompt
+                        composerFocused = false
+                        prompt = ""
+                        Task { await state.send(text) }
+                    }
+                } label: {
+                    Image(systemName: running ? "stop.fill" : "arrow.up")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
+                        .frame(width: 42, height: 42)
+                        .background(Color.primary.opacity(running || canSend ? 1 : 0.22), in: Circle())
+                }.buttonStyle(.plain)
+                .disabled(!running && !canSend)
+                .accessibilityLabel(running ? "Остановить" : "Отправить")
+            }
+        }
+        .padding(11)
+        .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 23))
+        .overlay { RoundedRectangle(cornerRadius: 23).strokeBorder(composerFocused ? NovaPalette.accent.opacity(0.50) : NovaPalette.line) }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+}
+private struct NovaMessageText: View {
+    let content: String
+    var body: some View {
+        Group {
+            if let formatted = try? AttributedString(markdown: content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+                Text(formatted)
+            } else { Text(content) }
+        }
+        .font(.body).lineSpacing(5).textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+struct MessageView: View {
+    let message: Message
+    private var isUser: Bool { message.role == "user" }
+    var body: some View {
+        if isUser {
+            HStack(alignment: .top) {
+                Spacer(minLength: 38)
+                Text(message.content)
+                    .font(.body).lineSpacing(4).textSelection(.enabled)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 20))
+                    .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(NovaPalette.line) }
+                    .contextMenu { Button { UIPasteboard.general.string = message.content } label: { Label("Копировать", systemImage: "doc.on.doc") } }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 8) { NovaMark(size: 28); Text("Nova AI").font(.subheadline.weight(.semibold)) }
+                NovaMessageText(content: message.content)
+                HStack(spacing: 18) {
+                    Button { UIPasteboard.general.string = message.content } label: { Image(systemName: "doc.on.doc") }
+                        .accessibilityLabel("Копировать ответ")
+                    ShareLink(item: message.content) { Image(systemName: "square.and.arrow.up") }
+                        .accessibilityLabel("Поделиться ответом")
+                }.font(.system(size: 15)).foregroundStyle(.secondary).buttonStyle(.plain)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 struct HistoryView:View {
@@ -153,7 +488,7 @@ struct HistoryView:View {
         ForEach(state.chats.filter{($0.archived==1)==archived && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query))}){chat in
             Button{choose(chat)}label:{VStack(alignment:.leading){Label(chat.title,systemImage:chat.pinned==1 ? "pin.fill":"bubble.left");Text(chat.model).font(.caption).foregroundStyle(.secondary)}}
             .swipeActions{Button(chat.archived==1 ? "Вернуть":"Архив"){Task{await state.updateChat(chat.id,fields:["archived":chat.archived==0])}}.tint(.gray)}
-            .swipeActions(edge:.leading){Button(chat.pinned==1 ? "Открепить":"Закрепить"){Task{await state.updateChat(chat.id,fields:["pinned":chat.pinned==0])}}.tint(.cyan)}
+            .swipeActions(edge:.leading){Button(chat.pinned==1 ? "Открепить":"Закрепить"){Task{await state.updateChat(chat.id,fields:["pinned":chat.pinned==0])}}.tint(NovaPalette.accent)}
             .contextMenu{Button("Переименовать"){rename=chat;title=chat.title}}
         }
     }.searchable(text:$query).navigationTitle("История").refreshable{await state.refresh()}.alert("Переименовать",isPresented:Binding(get:{rename != nil},set:{if !$0{rename=nil}})){TextField("Название",text:$title);Button("Сохранить"){if let rename{Task{await state.updateChat(rename.id,fields:["title":title])}};rename=nil};Button("Отмена",role:.cancel){rename=nil}}}}
@@ -171,7 +506,7 @@ struct AgentLog:View {
             }
             let reasoning=events.filter{$0.kind=="reasoning_content"}.map{$0.text}.joined()
             if !reasoning.isEmpty {DisclosureGroup("Дополнительные данные модели"){Text(reasoning).font(.caption).textSelection(.enabled)}}
-        }.padding(12).background(.thinMaterial,in:RoundedRectangle(cornerRadius:14))
+        }.padding(12).background(NovaPalette.surface,in:RoundedRectangle(cornerRadius:16)).overlay { RoundedRectangle(cornerRadius:16).strokeBorder(NovaPalette.line) }
     }
 }
 struct ApprovalView:View {
@@ -181,14 +516,14 @@ struct ApprovalView:View {
 }
 struct ProjectsView:View {
     @EnvironmentObject var state:NovaState
-    var body:some View{NavigationStack{List(state.projects){project in NavigationLink{ProjectDetail(project:project)}label:{VStack(alignment:.leading,spacing:5){Label(project.name,systemImage:"folder.fill").font(.headline);Text(project.path).font(.caption).foregroundStyle(.secondary);Text(["read_only":"Только чтение","confirm":"С подтверждением","autonomous":"Автономный"][project.mode] ?? project.mode).font(.caption)}}}.overlay{if state.projects.isEmpty {ContentUnavailableView("Нет проектов",systemImage:"folder",description:Text("Добавьте рабочую папку в Nova AI Host."))}}.navigationTitle("Проекты").refreshable{await state.refresh()}}}
+    var body:some View{NavigationStack{List(state.projects){project in NavigationLink{ProjectDetail(project:project)}label:{VStack(alignment:.leading,spacing:5){Label(project.name,systemImage:"folder.fill").font(.headline);Text(project.path).font(.caption).foregroundStyle(.secondary);Text(["read_only":"Только чтение","confirm":"С подтверждением","autonomous":"Автономный"][project.mode] ?? project.mode).font(.caption)}}}.overlay{if state.projects.isEmpty {ContentUnavailableView("Нет проектов",systemImage:"folder",description:Text("Добавьте рабочую папку в Nova AI Host."))}}.scrollContentBackground(.hidden).background(NovaPalette.canvas).navigationTitle("Проекты").refreshable{await state.refresh()}}}
 }
 struct ProjectDetail:View {
     @EnvironmentObject var state:NovaState
     let project:Project
     @State private var files:[String]=[]
     @State private var query=""
-    var body:some View{List{Section{Button("Выбрать для программирования"){state.project=project.id;state.mode="code"}};Section("Файлы"){ForEach(files.filter{query.isEmpty || $0.localizedCaseInsensitiveContains(query)},id:\.self){path in NavigationLink(path){FileView(project:project.id,path:path)}}}}.navigationTitle(project.name).searchable(text:$query).task{do{files=try await state.files(project.id)}catch{state.error=error.localizedDescription}}}
+    var body:some View{List{Section{Button("Выбрать для программирования"){state.project=project.id;state.mode="code"}};Section("Файлы"){ForEach(files.filter{query.isEmpty || $0.localizedCaseInsensitiveContains(query)},id:\.self){path in NavigationLink(path){FileView(project:project.id,path:path)}}}}.scrollDismissesKeyboard(.immediately).navigationTitle(project.name).searchable(text:$query).task{do{files=try await state.files(project.id)}catch{state.error=error.localizedDescription}}}
 }
 struct FileView:View {
     @EnvironmentObject var state:NovaState
@@ -198,7 +533,7 @@ struct FileView:View {
 }
 struct JobsView:View {
     @EnvironmentObject var state:NovaState
-    var body:some View{NavigationStack{List{ForEach(state.jobs){job in NavigationLink{JobDetail(job:job)}label:{VStack(alignment:.leading,spacing:5){Text(job.prompt).lineLimit(2).font(.headline);Text(statusTitle(job.status)).font(.caption).foregroundStyle(.secondary);Text(Date(timeIntervalSince1970:job.created),style:.relative).font(.caption2)}}}}.navigationTitle("Задания").refreshable{await state.refresh()}.task{await state.refresh()}}}
+    var body:some View{NavigationStack{List{ForEach(state.jobs){job in NavigationLink{JobDetail(job:job)}label:{VStack(alignment:.leading,spacing:5){Text(job.prompt).lineLimit(2).font(.headline);Text(statusTitle(job.status)).font(.caption).foregroundStyle(.secondary);Text(Date(timeIntervalSince1970:job.created),style:.relative).font(.caption2)}}}}.scrollContentBackground(.hidden).background(NovaPalette.canvas).navigationTitle("Задания").refreshable{await state.refresh()}.task{await state.refresh()}}}
 }
 struct JobDetail:View {
     @EnvironmentObject var state:NovaState
@@ -215,10 +550,10 @@ struct ComputerView:View {
             Text(m.computer).font(.title.bold());Text(m.os).font(.caption).foregroundStyle(.secondary)
             metric("CPU",m.cpu_percent.map{String(format:"%.0f %%",$0)});metric("RAM",m.ram_used.map{String(format:"%.1f ГБ",$0/1073741824)})
             if let gpu=m.gpu.first {Text(gpu.name).font(.headline);metric("GPU",gpu.utilization.map{String(format:"%.0f %%",$0)});metric("VRAM",gpu.vram_used.map{String(format:"%.0f МБ",$0)});metric("Температура",gpu.temperature.map{String(format:"%.0f °C",$0)});metric("Энергопотребление",gpu.power_w.map{String(format:"%.0f Вт",$0)})
-                Chart(Array(state.gpuHistory.enumerated()),id:\.offset){item in LineMark(x:.value("Отсчёт",item.offset),y:.value("GPU",item.element)).foregroundStyle(.cyan)}.chartYScale(domain:0...100).frame(height:150)
+                Chart(Array(state.gpuHistory.enumerated()),id:\.offset){item in LineMark(x:.value("Отсчёт",item.offset),y:.value("GPU",item.element)).foregroundStyle(NovaPalette.accent)}.chartYScale(domain:0...100).frame(height:150)
             }else{Text("Данные GPU недоступны").foregroundStyle(.secondary)}
         }else{ProgressView("Получение показателей")}
-    }.padding()}.navigationTitle("Компьютер").task{while !Task.isCancelled{await state.monitor();try? await Task.sleep(for:.seconds(8))}}}}
+    }.padding()}.background(NovaPalette.canvas).navigationTitle("Компьютер").task{while !Task.isCancelled{await state.monitor();try? await Task.sleep(for:.seconds(8))}}}}
     func metric(_ title:String,_ value:String?)->some View{HStack{Text(title).foregroundStyle(.secondary);Spacer();Text(value ?? "Нет данных").font(.headline)}.padding().background(.thinMaterial,in:RoundedRectangle(cornerRadius:14))}
 }
 struct SettingsView:View {
@@ -234,6 +569,6 @@ struct SettingsView:View {
         Section("Уведомления"){Button("Разрешить уведомления"){Task{if (try? await UNUserNotificationCenter.current().requestAuthorization(options:[.alert,.sound,.badge])) == true {UIApplication.shared.registerForRemoteNotifications()}}}}
         Section("Навыки"){ForEach(state.skills,id:\.self){Text($0)}}
         Section("Устройства"){ForEach(state.devices){d in HStack{Text(d.name);Spacer();if d.revoked==0{Button("Отозвать",role:.destructive){Task{await state.revoke(d.id)}}}else{Text("Отозвано").foregroundStyle(.secondary)}}}}
-        Section("О приложении"){Text("Nova AI 0.1.0");Button("Проверить соединение"){Task{await state.refresh();await state.settings()}}}
-    }.navigationTitle("Настройки").task{await state.settings()}.sheet(isPresented:$pair){PairView()}}}
+        Section("О приложении"){Text("Nova AI \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")");Button("Проверить соединение"){Task{await state.refresh();await state.settings()}}}
+    }.scrollContentBackground(.hidden).background(NovaPalette.canvas).navigationTitle("Настройки").task{await state.settings()}.sheet(isPresented:$pair){PairView()}}}
 }
