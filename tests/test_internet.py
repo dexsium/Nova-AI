@@ -51,6 +51,32 @@ class InternetTests(unittest.TestCase):
         self.assertEqual(rows[0]["indexed_at"],"2026-12-31T10:00:00+00:00")
         self.assertNotIn("published_at",rows[0])
 
+    def test_selected_web_plugin_requires_real_search(self):
+        class Fake:
+            def complete(self,messages,model,tools,cancel,emit,opts):
+                if messages[-1]["role"]=="tool":
+                    return {"role":"assistant","content":"Search result"}, "stop", {}
+                self.assert_hint=messages[0]["content"]
+                return {"role":"assistant","content":None,"tool_calls":[{"id":"search","type":"function","function":{"name":"web_search","arguments":json.dumps({"query":"public topic"})}}]}, "tool_calls", {}
+        with tempfile.TemporaryDirectory() as d:
+            store=Store(Path(d)/"db.sqlite")
+            runtime=Runtime(store,{},Fake())
+            job,_=store.create_job({"request_id":"plugin","mode":"chat","model":"fixture","prompt":"Public topic","options":{"plugin":"web_search"}})
+            with patch("host.internet.call",return_value={"results":[{"url":"https://example.org/a","title":"A"}]}) as call:
+                status,answer=runtime.run(job,threading.Event())
+            self.assertEqual(status,"completed")
+            self.assertIn("https://example.org/a",answer)
+            call.assert_called_once_with("web_search",{"query":"public topic"},unittest.mock.ANY)
+
+    def test_selected_plugin_disabled(self):
+        class Fake:
+            def complete(self,*args): raise AssertionError("Disabled plugin must not call model")
+        with tempfile.TemporaryDirectory() as d:
+            store=Store(Path(d)/"db.sqlite")
+            runtime=Runtime(store,{"internet_enabled":False},Fake())
+            job,_=store.create_job({"request_id":"plugin-off","mode":"chat","model":"fixture","prompt":"Public topic","options":{"plugin":"web_search"}})
+            self.assertIn("отключены",runtime.run(job,threading.Event())[1])
+
     def test_auto_news_before_model(self):
         class Fake:
             def complete(self,messages,model,tools,cancel,emit,opts):
