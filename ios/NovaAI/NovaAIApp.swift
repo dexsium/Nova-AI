@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 import LocalAuthentication
 import UserNotifications
 import SafariServices
+import PhotosUI
 
 @main struct NovaAIApp: App {
     @UIApplicationDelegateAdaptor(PushDelegate.self) var pushDelegate
@@ -51,6 +52,7 @@ struct RootView:View {
     @State private var historyOpen = false
     @State private var browserPage: NovaBrowserPage?
     @GestureState private var drawerOffset: CGFloat = 0
+    @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.22))) private var openingOffset: CGFloat = 0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var selection = 0
     @State private var historyRevision = 0
@@ -60,9 +62,25 @@ struct RootView:View {
             if faceID && !unlocked { VStack(spacing:20){Image(systemName:"lock.shield").font(.system(size:54));Text("Nova AI защищена").font(.title2.bold());Button("Разблокировать",action:unlock).buttonStyle(.borderedProminent)} }
             else if state.current==nil { PairView() }
             else {
+                GeometryReader { rootGeo in
                 ZStack(alignment: .leading) {
                     TabView(selection: $selection) {
-                        ChatView(history: $historyOpen, historyRevision: historyRevision).tabItem {Label("Чаты",systemImage:"bubble.left.and.bubble.right")}.tag(0)
+                        ChatView(history: $historyOpen, historyRevision: historyRevision)
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 18, coordinateSpace: .named("novaDrawer"))
+                                    .updating($openingOffset) { value, offset, _ in
+                                        guard !historyOpen, selection == 0, value.startLocation.x < rootGeo.size.width * 0.65,
+                                              value.translation.width > 0, value.translation.width > abs(value.translation.height) * 1.6 else { return }
+                                        offset = min(rootGeo.size.width, value.translation.width)
+                                    }
+                                    .onEnded { value in
+                                        guard !historyOpen, selection == 0, value.startLocation.x < rootGeo.size.width * 0.65,
+                                              value.translation.width > 45, value.translation.width > abs(value.translation.height) * 1.6 else { return }
+                                        if value.translation.width > rootGeo.size.width * 0.28 || value.predictedEndTranslation.width > rootGeo.size.width * 0.55 {
+                                            historyOpen = true
+                                        }
+                                    }
+                            ).tabItem {Label("Чаты",systemImage:"bubble.left.and.bubble.right")}.tag(0)
                         ProjectsView().tabItem {Label("Проекты",systemImage:"folder")}.tag(1)
                         ComputerView().tabItem {Label("Компьютер",systemImage:"desktopcomputer")}.tag(2)
                         SettingsView().tabItem {Label("Настройки",systemImage:"gearshape")}.tag(3)
@@ -70,12 +88,12 @@ struct RootView:View {
                     .onChange(of: state.project) { _, project in if project != nil { selection = 0; historyRevision += 1 } }
                     .accessibilityHidden(historyOpen)
                     .allowsHitTesting(!historyOpen)
-                    .blur(radius: historyOpen && !reduceTransparency ? 14 : 0, opaque: true)
-                    if historyOpen {
-                        Color.black.opacity(0.10).ignoresSafeArea()
+                    .blur(radius: reduceTransparency ? 0 : 14 * (historyOpen ? 1 : min(1, openingOffset / max(1, rootGeo.size.width))), opaque: true)
+                    Group {
+                        Color.black.opacity(Double(0.10 * (historyOpen ? 1 : min(1, openingOffset / max(1, rootGeo.size.width))))).ignoresSafeArea()
                             .onTapGesture { historyOpen = false }
                             .accessibilityHidden(true)
-                            .transition(.opacity).zIndex(1)
+                            .allowsHitTesting(historyOpen).zIndex(1)
                         GeometryReader { geo in
                             HistoryView(choose: { chat in
                                 historyOpen = false
@@ -104,7 +122,7 @@ struct RootView:View {
                                 }
                             }
                             .contentShape(Rectangle())
-                            .offset(x: drawerOffset)
+                            .offset(x: historyOpen ? drawerOffset : -geo.size.width + openingOffset)
                             .simultaneousGesture(
                                 DragGesture(minimumDistance: 18)
                                     .updating($drawerOffset) { value, offset, _ in
@@ -120,11 +138,14 @@ struct RootView:View {
                             )
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .transition(reduceMotion ? .opacity : .move(edge: .leading))
+                        .allowsHitTesting(historyOpen)
+                        .accessibilityHidden(!historyOpen)
                         .zIndex(2)
                     }
                 }
+                .coordinateSpace(name: "novaDrawer")
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.26), value: historyOpen)
+                }
             }
         }
         .environment(\.openURL, OpenURLAction { url in
@@ -256,13 +277,18 @@ struct ChatView: View {
     @Binding var history: Bool
     let historyRevision: Int
     @State private var importer = false
+    @State private var photoPicker = false
+    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var importingPhotos = false
+    @State private var cameraPicker = false
+    @State private var pluginPicker = false
     @State private var modelPicker = false
     @State private var greeting = NovaGreeting.next()
     @State private var autoFollow = true
     @FocusState private var composerFocused: Bool
     private var running: Bool { state.activeJob.map { !$0.terminal } ?? false }
     private var canSend: Bool {
-        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.busy && state.connected && !state.model.isEmpty
+        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.busy && !importingPhotos && state.connected && !state.model.isEmpty
     }
     private var connection: String {
         state.connected ? "Подключен" : "Нет соединения"
@@ -280,15 +306,60 @@ struct ChatView: View {
             .sheet(isPresented: $modelPicker) { ReasoningPicker().presentationDetents([.large]) }
             .fileImporter(isPresented: $importer, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result { for url in urls { state.addFile(url) } }
+                else if case .failure(let error) = result { state.error = error.localizedDescription }
+            }
+            .photosPicker(isPresented: $photoPicker, selection: $photoItems, maxSelectionCount: max(1, 4 - state.attachments.count), matching: .images)
+            .onChange(of: photoItems) { _, selected in
+                guard !selected.isEmpty, !importingPhotos else { return }
+                let host = state.current?.id
+                let chat = state.activeChat
+                importingPhotos = true
+                Task {
+                    defer { photoItems = []; importingPhotos = false }
+                    for item in selected {
+                        guard state.current?.id == host, state.activeChat == chat else { return }
+                        do {
+                            guard let data = try await item.loadTransferable(type: Data.self), let image = UIImage(data: data) else {
+                                state.error = "Не удалось открыть фотографию"; continue
+                            }
+                            guard state.current?.id == host, state.activeChat == chat else { return }
+                            state.addImage(image, name: "Фото")
+                        } catch { state.error = "Не удалось загрузить фотографию: " + error.localizedDescription }
+                    }
+                }
+            }
+            .fullScreenCover(isPresented: $cameraPicker) {
+                NovaAttachmentCamera { image in
+                    cameraPicker = false
+                    if let image { state.addImage(image, name: "Камера") }
+                }.ignoresSafeArea()
+            }
+            .sheet(isPresented: $pluginPicker) {
+                NovaPluginPicker().environmentObject(state).presentationDetents([.medium, .large])
             }
             .onAppear { if state.messages.isEmpty { greeting = NovaGreeting.next(excluding: greeting) } }
             .onDisappear { composerFocused = false }
             .onChange(of: state.activeChat) { _, _ in composerFocused = false }
+            .onChange(of: history) { _, opened in if opened { composerFocused = false } }
             .onChange(of: historyRevision) { _, _ in
                 composerFocused = false
                 prompt = ""
                 greeting = NovaGreeting.next(excluding: greeting)
             }
+        }
+    }
+    private func openAttachmentCamera() {
+        composerFocused = false
+        guard state.attachments.count < 4 else { state.error = "Можно прикрепить не более четырёх файлов"; return }
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else { state.error = "Камера недоступна на этом устройстве"; return }
+        Task {
+            let status = AVCaptureDevice.authorizationStatus(for: .video)
+            let granted: Bool
+            if status == .authorized { granted = true }
+            else if status == .notDetermined { granted = await AVCaptureDevice.requestAccess(for: .video) }
+            else { granted = false }
+            if granted { cameraPicker = true }
+            else { state.error = "Разрешите Nova AI использовать камеру в настройках iPhone." }
         }
     }
     private func startNewChat() {
@@ -449,6 +520,15 @@ struct ChatView: View {
                     }.buttonStyle(.plain).accessibilityLabel("Отключить проект")
                 }.padding(.horizontal, 5)
             }
+            if let plugin = state.selectedPlugin {
+                HStack {
+                    Label(plugin.title, systemImage: plugin.icon).font(.caption.weight(.medium)).foregroundStyle(NovaPalette.accent)
+                    Button { state.selectedPlugin = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                        .buttonStyle(.plain).accessibilityLabel("Убрать плагин")
+                    Spacer()
+                }.padding(.horizontal, 5)
+            }
+            if importingPhotos { ProgressView("Загрузка фото…").font(.caption) }
             if !state.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack {
@@ -472,10 +552,21 @@ struct ChatView: View {
                 .simultaneousGesture(TapGesture().onEnded { composerFocused = true })
                 .accessibilityIdentifier("nova.composer")
             HStack(spacing: 7) {
-                NovaIconButton(icon: "paperclip", title: "Прикрепить файл") {
-                    composerFocused = false
-                    importer = true
+                Menu {
+                    Button { openAttachmentCamera() } label: { Label("Камера", systemImage: "camera") }
+                        .disabled(state.attachments.count >= 4 || importingPhotos)
+                    Button { composerFocused = false; photoPicker = true } label: { Label("Фото", systemImage: "photo.on.rectangle") }
+                        .disabled(state.attachments.count >= 4 || importingPhotos)
+                    Button { composerFocused = false; importer = true } label: { Label("Файлы", systemImage: "paperclip") }
+                        .disabled(state.attachments.count >= 4 || importingPhotos)
+                    Button { composerFocused = false; pluginPicker = true } label: { Label("Плагины", systemImage: "puzzlepiece.extension") }
+                } label: {
+                    Image(systemName: "paperclip").font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(.primary).frame(width: 44, height: 44).contentShape(Rectangle())
                 }
+                .menuOrder(.fixed)
+                .accessibilityLabel("Добавить вложение")
+                .accessibilityIdentifier("nova.attachmentsMenu")
                 Rectangle().fill(NovaPalette.line).frame(width: 1, height: 23)
                 modelMenu
                 Color.clear
@@ -513,6 +604,63 @@ struct ChatView: View {
         .background { RoundedRectangle(cornerRadius: 23).fill(NovaPalette.surface) }
         .overlay { RoundedRectangle(cornerRadius: 23).strokeBorder(composerFocused ? NovaPalette.accent.opacity(0.50) : NovaPalette.line).allowsHitTesting(false) }
         .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+}
+private struct NovaAttachmentCamera: UIViewControllerRepresentable {
+    let finish: (UIImage?) -> Void
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let finish: (UIImage?) -> Void
+        init(finish: @escaping (UIImage?) -> Void) { self.finish = finish }
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { finish(nil) }
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            finish(info[.originalImage] as? UIImage)
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(finish: finish) }
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.mediaTypes = [UTType.image.identifier]
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ controller: UIImagePickerController, context: Context) {}
+}
+private struct NovaPluginPicker: View {
+    @EnvironmentObject var state: NovaState
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            List {
+                Button {
+                    state.selectedPlugin = nil; dismiss()
+                } label: {
+                    HStack { Label("Автоматически", systemImage: "sparkles"); Spacer(); if state.selectedPlugin == nil { Image(systemName: "checkmark") } }
+                }
+                ForEach(state.availablePlugins) { plugin in
+                    Button {
+                        state.selectedPlugin = plugin; dismiss()
+                    } label: {
+                        HStack(alignment: .center) {
+                            Image(systemName: plugin.icon).foregroundStyle(NovaPalette.accent).frame(width: 32)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(plugin.title).foregroundStyle(.primary)
+                                Text(plugin.detail).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if state.selectedPlugin == plugin { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+                if state.availablePlugins.isEmpty {
+                    Text("Host не сообщил о доступных плагинах. Обновите Host и проверьте настройки интернета.").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Плагины")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
+        }
+        .task { await state.refresh() }
     }
 }
 private struct NovaMessageText: View {
