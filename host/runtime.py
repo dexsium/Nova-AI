@@ -35,6 +35,8 @@ class Runtime:
         if not isinstance(options,dict): raise ValueError("Invalid options")
         for field,low,high in (("temperature",0,2),("top_p",0,1),("max_tokens",1,32768)):
             if field in options and (not isinstance(options[field],(int,float)) or not low<=options[field]<=high): raise ValueError("Invalid "+field)
+        if "reasoning_effort" in options and options["reasoning_effort"] not in ("low","medium","high"):
+            raise ValueError("Invalid reasoning_effort")
         attachments=options.get("attachments",[])
         if not isinstance(attachments,list) or len(attachments)>4: raise ValueError("Attachment limit")
         for a in attachments:
