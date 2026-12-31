@@ -6,6 +6,7 @@ struct Endpoint: Codable, Identifiable, Equatable {
     let host_id: String
     let address: String
     let fingerprint: String?
+    var remote_address: String? = nil
     var id: String { host_id }
 }
 struct Invitation: Codable {
@@ -18,7 +19,7 @@ struct Invitation: Codable {
 struct PairResponse: Decodable { let device_id: String; let token: String; let host_id: String }
 struct ModelInfo: Codable, Identifiable { let id: String; let context_length: Int?; let max_model_len: Int? }
 struct Models: Decodable { let data: [ModelInfo] }
-struct HostStatus: Decodable { let host_id: String; let strata: Bool; let models: [ModelInfo]; let active_jobs: Int; let internet_tools: [String]? }
+struct HostStatus: Decodable { let host_id: String; let strata: Bool; let models: [ModelInfo]; let active_jobs: Int; let internet_tools: [String]?; let remote_address: String? }
 enum NovaPlugin: String, Identifiable {
     case webSearch = "web_search"
     case weather = "get_weather"
@@ -120,38 +121,123 @@ final class TrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate,
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
-final class API: @unchecked Sendable {
-    let endpoint: Endpoint; let token: String?
-    private let session: URLSession
-    init(endpoint: Endpoint, token: String?) throws {
-        guard let url = URL(string:endpoint.address), url.scheme == "https", let host = url.host, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { throw APIError(message:"Требуется HTTPS-адрес Host") }
-        self.endpoint = endpoint; self.token = token
-        let config = URLSessionConfiguration.ephemeral; config.timeoutIntervalForRequest = 35; config.timeoutIntervalForResource = 60
-        session = URLSession(configuration:config,delegate:TrustDelegate(fingerprint:endpoint.fingerprint,host:host),delegateQueue:nil)
+private actor NovaRouteCache {
+    private var selected: Int?
+    private var checkedAt = Date.distantPast
+    func read() -> (Int?, Bool) { (selected, Date().timeIntervalSince(checkedAt) < 15) }
+    func success(_ index: Int) { selected = index; checkedAt = Date() }
+    func reset() { checkedAt = .distantPast }
+    func invalidate(_ index: Int) {
+        if selected == index { checkedAt = .distantPast }
     }
-    deinit { session.invalidateAndCancel() }
-    func request(_ path: String, body: [String:Any]? = nil) throws -> URLRequest {
-        guard let u = URL(string:endpoint.address.trimmingCharacters(in:CharacterSet(charactersIn:"/"))+path) else { throw APIError(message:"Некорректный URL") }
+}
+
+final class API: @unchecked Sendable {
+    private struct Route: @unchecked Sendable {
+        let address: String
+        let session: URLSession
+    }
+    private struct Ping: Decodable { let host_id: String }
+    let endpoint: Endpoint; let token: String?
+    private let routes: [Route]
+    private let cache = NovaRouteCache()
+    static func validRemote(_ value: String) -> Bool {
+        guard let u = URL(string: value), u.scheme == "https",
+              let host = u.host, !host.isEmpty, u.user == nil, u.password == nil,
+              u.query == nil, u.fragment == nil, u.path.isEmpty || u.path == "/" else { return false }
+        return true
+    }
+    static func validPin(_ value: String?) -> Bool {
+        guard let value else { return false }
+        return value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
+    }
+    init(endpoint: Endpoint, token: String?) throws {
+        self.endpoint = endpoint; self.token = token
+        var addresses = [endpoint.address]
+        if let remote = endpoint.remote_address, remote != endpoint.address {
+            guard Self.validRemote(remote), Self.validPin(endpoint.fingerprint), token != nil else {
+                throw APIError(message:"Удалённое подключение требует HTTPS и подтверждённого сертификата Host")
+            }
+            addresses.append(remote)
+        }
+        var result: [Route] = []
+        for address in addresses {
+            guard let url = URL(string:address), url.scheme == "https", let host = url.host, url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else {
+                throw APIError(message:"Требуется HTTPS-адрес Host")
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 35; config.timeoutIntervalForResource = 60
+            result.append(Route(address:address, session:URLSession(configuration:config,
+                delegate:TrustDelegate(fingerprint:endpoint.fingerprint,host:host),delegateQueue:nil)))
+        }
+        routes = result
+    }
+    deinit { for route in routes { route.session.invalidateAndCancel() } }
+    func request(_ path: String, body: [String:Any]? = nil, index: Int = 0) throws -> URLRequest {
+        guard let u = URL(string:routes[index].address.trimmingCharacters(in:CharacterSet(charactersIn:"/"))+path) else { throw APIError(message:"Некорректный URL") }
         var r = URLRequest(url:u)
         if let token { r.setValue("Bearer "+token,forHTTPHeaderField:"Authorization") }
         if let body { r.httpMethod="POST"; r.setValue("application/json",forHTTPHeaderField:"Content-Type"); r.httpBody=try JSONSerialization.data(withJSONObject:body) }
         return r
     }
-    func get<T:Decodable>(_ path: String, body: [String:Any]? = nil) async throws -> T {
-        let (data,response)=try await session.data(for:request(path,body:body))
+    func resetRoutes() async { await cache.reset() }
+    private func probe(_ index: Int) async throws {
+        var req = try request("/v1/ping",index:index)
+        req.timeoutInterval = 2.5
+        let (data,response) = try await routes[index].session.data(for:req)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              try JSONDecoder().decode(Ping.self,from:data).host_id == endpoint.host_id else {
+            throw APIError(message:"Host не подтвердил подключение")
+        }
+    }
+    private func choose(force: Bool = false, excluding: Int? = nil) async throws -> Int {
+        guard routes.count > 1 else { return 0 }
+        let (selected,fresh) = await cache.read()
+        if !force, fresh, let selected, selected != excluding { return selected }
+        let order = fresh && selected == 1 ? [1,0] : [0,1]
+        var last: Error = APIError(message:"Компьютер недоступен")
+        for index in order where index != excluding {
+            try Task.checkCancellation()
+            do {
+                try await probe(index)
+                await cache.success(index)
+                return index
+            } catch { last = error }
+        }
+        throw last
+    }
+    private func load<T:Decodable>(_ path: String, body: [String:Any]?, index: Int) async throws -> T {
+        let (data,response)=try await routes[index].session.data(for:request(path,body:body,index:index))
         guard let r=response as? HTTPURLResponse, (200..<300).contains(r.statusCode) else { throw APIError(message:"Ошибка Host: \((response as? HTTPURLResponse)?.statusCode ?? 0)") }
         return try JSONDecoder().decode(T.self,from:data)
     }
+    func get<T:Decodable>(_ path: String, body: [String:Any]? = nil) async throws -> T {
+        let index = try await choose(force: body != nil)
+        do { return try await load(path,body:body,index:index) }
+        catch {
+            await cache.invalidate(index)
+            // Do not repeat non-idempotent POSTs. Job submission has a stable request_id.
+            guard routes.count > 1, !Task.isCancelled, error is URLError,
+                  body == nil || (path == "/v1/jobs" && body?["request_id"] is String) else { throw error }
+            let next = try await choose(force:true,excluding:index)
+            return try await load(path,body:body,index:next)
+        }
+    }
     func stream(_ job: String, after: Int, receive: @escaping @MainActor (AgentEvent)->Void) async throws {
-        var streamRequest=try request("/v1/jobs/"+job+"/stream?after="+String(after))
-        streamRequest.setValue("text/event-stream",forHTTPHeaderField:"Accept")
-        streamRequest.setValue("no-cache",forHTTPHeaderField:"Cache-Control")
-        let (bytes,response)=try await session.bytes(for:streamRequest)
-        guard let r=response as? HTTPURLResponse, r.statusCode==200 else { throw APIError(message:"Поток недоступен") }
-        for try await line in bytes.lines {
-            try Task.checkCancellation()
-            if let event=try NovaStreamLine.event(from:line) { await receive(event) }
+        let index = try await choose()
+        do {
+            var streamRequest=try request("/v1/jobs/"+job+"/stream?after="+String(after),index:index)
+            streamRequest.setValue("text/event-stream",forHTTPHeaderField:"Accept")
+            streamRequest.setValue("no-cache",forHTTPHeaderField:"Cache-Control")
+            let (bytes,response)=try await routes[index].session.bytes(for:streamRequest)
+            guard let r=response as? HTTPURLResponse, r.statusCode==200 else { throw APIError(message:"Поток недоступен") }
+            for try await line in bytes.lines {
+                try Task.checkCancellation()
+                if let event = try NovaStreamLine.event(from:line) { await receive(event) }
+            }
+        } catch {
+            await cache.invalidate(index)
+            throw error
         }
     }
 }
-
