@@ -177,7 +177,7 @@ struct ChatView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                header
+                header.simultaneousGesture(TapGesture().onEnded { composerFocused = false })
                 transcript
                 composer
             }
@@ -265,7 +265,8 @@ struct ChatView: View {
                     .contentShape(Rectangle())
                 }
                 .scrollDismissesKeyboard(.immediately)
-                .background(NovaPalette.canvas.onTapGesture { composerFocused = false })
+                .contentShape(Rectangle())
+                .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
                 .onChange(of: state.messages.count) { _, _ in
                     if !composerFocused { proxy.scrollTo("end", anchor: .bottom) }
                 }
@@ -324,7 +325,7 @@ struct ChatView: View {
     private func suggestion(_ title: String, icon: String, draft: String) -> some View {
         Button {
             prompt = draft
-            composerFocused = true
+            composerFocused = false
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: icon).foregroundStyle(NovaPalette.accent).frame(width: 24)
@@ -377,6 +378,7 @@ struct ChatView: View {
                     Text("Выберите проект").tag(String?.none)
                     ForEach(state.projects) { Text($0.name).tag(Optional($0.id)) }
                 }.pickerStyle(.menu).font(.subheadline)
+                .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
             }
             if !state.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -389,7 +391,7 @@ struct ChatView: View {
                             }.buttonStyle(.plain)
                         }
                     }
-                }
+                }.simultaneousGesture(TapGesture().onEnded { composerFocused = false })
             }
             TextField("Сообщение Nova AI", text: $prompt, axis: .vertical)
                 .font(.body).lineLimit(1...6)
@@ -428,11 +430,11 @@ struct ChatView: View {
                 }.buttonStyle(.plain)
                 .disabled(!running && !canSend)
                 .accessibilityLabel(running ? "Остановить" : "Отправить")
-            }
+            }.simultaneousGesture(TapGesture().onEnded { composerFocused = false })
         }
         .padding(11)
-        .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 23))
-        .overlay { RoundedRectangle(cornerRadius: 23).strokeBorder(composerFocused ? NovaPalette.accent.opacity(0.50) : NovaPalette.line) }
+        .background { RoundedRectangle(cornerRadius: 23).fill(NovaPalette.surface).onTapGesture { composerFocused = false } }
+        .overlay { RoundedRectangle(cornerRadius: 23).strokeBorder(composerFocused ? NovaPalette.accent.opacity(0.50) : NovaPalette.line).allowsHitTesting(false) }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
 }
