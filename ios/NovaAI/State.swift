@@ -16,6 +16,7 @@ import UIKit
     @Published var activeChat:String?
     @Published var activeJob:Job?
     @Published var events:[AgentEvent]=[]
+    @Published private(set) var liveContent=""
     @Published var error=""
     @Published var skills:[String]=[]
     @Published var devices:[Device]=[]
@@ -36,7 +37,7 @@ import UIKit
         if let first=endpoints.first { select(first) }
     }
     func select(_ endpoint:Endpoint) {
-        watcher?.cancel(); current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[]; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil
+        watcher?.cancel(); current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil
         guard let token=Keychain.get(endpoint.host_id) else { error="Компьютер не сопряжён"; return }
         do { api=try API(endpoint:endpoint,token:token); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
     }
@@ -61,7 +62,7 @@ import UIKit
     func disconnect() {
         watcher?.cancel(); api=nil; connected=false
         if let ep=current { Keychain.delete(ep.id); endpoints.removeAll {$0.id==ep.id}; UserDefaults.standard.set(try? JSONEncoder().encode(endpoints),forKey:"hosts") }
-        current=nil; activeChat=nil; messages=[];events=[];chats=[];jobs=[]
+        current=nil; activeChat=nil; messages=[];events=[];liveContent="";chats=[];jobs=[]
     }
     private var cacheURL:URL? {
         guard let id=current?.id else {return nil}
@@ -96,7 +97,7 @@ import UIKit
         guard let api else{return}
         do{let _:JSONValue=try await api.get("/v1/chats/"+id+"/update",body:fields);await refresh()}catch{self.error=error.localizedDescription}
     }
-    func newChat() {watcher?.cancel();activeChat=nil;activeJob=nil;messages=[];events=[];project=nil}
+    func newChat() {watcher?.cancel();activeChat=nil;activeJob=nil;messages=[];events=[];liveContent="";project=nil}
     func open(_ chat:Chat) async {
         newChat();activeChat=chat.id
         if let latest = jobs.filter({$0.chat == chat.id}).max(by: {$0.created < $1.created}), let id=latest.project, projects.contains(where: {$0.id == id}) { project=id }
@@ -122,21 +123,37 @@ import UIKit
         } catch {self.error=error.localizedDescription}
     }
     func watch(_ job:Job) {
-        watcher?.cancel();activeJob=job;events=[]
+        watcher?.cancel();activeJob=job;events=[];liveContent=""
         watcher=Task { [weak self] in
             guard let self,let api=self.api else{return}
             var delay:Double=0.5
             while !Task.isCancelled {
                 do {
                     try await api.stream(job.id,after:self.events.last?.seq ?? 0) { event in
-                        if self.activeJob?.id==job.id && event.seq > (self.events.last?.seq ?? 0) {self.connected=true;self.events.append(event);if event.kind=="approval"{Task{self.approvals=(try? await api.get("/v1/approvals")) ?? self.approvals}}}
+                        if !Task.isCancelled,self.activeJob?.id==job.id,event.seq > (self.events.last?.seq ?? 0) {
+                            self.connected=true
+                            self.events.append(event)
+                            if event.kind=="content" { self.liveContent += event.text }
+                            if event.kind=="approval" { Task { self.approvals=(try? await api.get("/v1/approvals")) ?? self.approvals } }
+                        }
                     }
-                    let updated:Job=try await api.get("/v1/jobs/"+job.id);guard !Task.isCancelled,self.activeJob?.id==job.id else{return};self.connected=true;self.activeJob=updated
-                    self.approvals=try await api.get("/v1/approvals")
+                    let updated:Job=try await api.get("/v1/jobs/"+job.id)
+                    guard !Task.isCancelled,self.activeJob?.id==job.id else{return}
+                    self.connected=true
                     if updated.terminal {
-                        if self.activeChat==updated.chat {self.messages=(try? await api.get("/v1/chats/"+updated.chat+"/messages")) ?? self.messages;self.saveMessages(updated.chat)}
+                        if self.activeChat==updated.chat {
+                            let finalMessages:[Message]=try await api.get("/v1/chats/"+updated.chat+"/messages")
+                            guard !Task.isCancelled,self.activeJob?.id==job.id,self.activeChat==updated.chat else{return}
+                            self.messages=finalMessages
+                            self.saveMessages(updated.chat)
+                        }
+                        // Keep the live answer visible until the final message is ready.
+                        self.activeJob=updated
+                        self.liveContent=""
                         await self.refresh();return
                     }
+                    self.activeJob=updated
+                    self.approvals=try await api.get("/v1/approvals")
                     delay=0.5
                 } catch {
                     if Task.isCancelled{return}
