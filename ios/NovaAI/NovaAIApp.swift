@@ -288,6 +288,9 @@ struct ChatView: View {
     @State private var modelPicker = false
     @State private var greeting = NovaGreeting.next()
     @State private var autoFollow = true
+    @State private var nearBottom = true
+    @State private var userScrolling = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var composerFocused: Bool
     private var running: Bool { state.activeJob.map { !$0.terminal } ?? false }
     private var canSend: Bool {
@@ -369,6 +372,8 @@ struct ChatView: View {
         composerFocused = false
         prompt = ""
         greeting = NovaGreeting.next(excluding: greeting)
+        nearBottom = true
+        autoFollow = true
         state.newChat()
     }
     private var header: some View {
@@ -446,15 +451,20 @@ struct ChatView: View {
                 .contentShape(Rectangle())
                 .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
                 .onChange(of: state.messages.count) { _, _ in
-                    if !composerFocused { proxy.scrollTo("end", anchor: .bottom) }
+                    if autoFollow && !composerFocused { proxy.scrollTo("end", anchor: .bottom) }
                 }
                 .onScrollPhaseChange { _, phase in
-                    if phase == .interacting { autoFollow = false }
+                    userScrolling = phase == .interacting || phase == .decelerating || phase == .tracking
+                    if userScrolling { autoFollow = false }
+                    else if phase == .idle && nearBottom { autoFollow = true }
                 }
                 .onScrollGeometryChange(for: Bool.self) { geometry in
-                    geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 70
-                } action: { _, nearBottom in
-                    if nearBottom { autoFollow = true }
+                    let distance = geometry.contentSize.height + geometry.contentInsets.bottom
+                        - geometry.contentOffset.y - geometry.containerSize.height
+                    return distance <= 70
+                } action: { _, isNearBottom in
+                    nearBottom = isNearBottom
+                    if isNearBottom && !userScrolling { autoFollow = true }
                 }
                 .onChange(of: state.liveContent.count) { _, _ in
                     if !composerFocused && autoFollow { proxy.scrollTo("end", anchor: .bottom) }
@@ -465,7 +475,37 @@ struct ChatView: View {
                 }
                 .onChange(of: state.activeChat) { _, _ in
                     autoFollow = true
+                    nearBottom = true
                     proxy.scrollTo("end", anchor: .bottom)
+                }
+                .overlay(alignment: .bottom) {
+                    Group {
+                        if !nearBottom && (!state.messages.isEmpty || !state.liveContent.isEmpty || state.activeJob != nil) {
+                            Button {
+                                composerFocused = false
+                                userScrolling = false
+                                autoFollow = true
+                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                                    proxy.scrollTo("end", anchor: .bottom)
+                                }
+                            } label: {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 44, height: 44)
+                                    .background(.regularMaterial, in: Circle())
+                                    .overlay { Circle().strokeBorder(NovaPalette.line) }
+                                    .shadow(color: .black.opacity(0.16), radius: 5, y: 2)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Перейти к концу диалога")
+                            .accessibilityIdentifier("nova.scrollToBottom")
+                            .padding(.bottom, 12)
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                        }
+                    }
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: nearBottom)
                 }
             }
         }
@@ -589,6 +629,7 @@ struct ChatView: View {
                     } else if canSend {
                         let text = prompt
                         composerFocused = false
+                        autoFollow = true
                         prompt = ""
                         Task { await state.send(text) }
                     }
