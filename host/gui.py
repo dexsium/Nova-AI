@@ -28,7 +28,7 @@ def save_gui_settings(settings):
 class App:
     def __init__(self,root):
         self.root=root; self.process=None
-        root.title("Nova AI Host"); root.geometry("680x490")
+        root.title("Nova AI Host"); root.geometry("760x590"); root.minsize(680,490)
         f=ttk.Frame(root,padding=20); f.pack(fill="both",expand=True)
         ttk.Label(f,text="Nova AI Host",font=("Segoe UI",20,"bold")).pack(anchor="w")
         settings=load_gui_settings()
@@ -40,7 +40,20 @@ class App:
         bar=ttk.Frame(f); bar.pack(fill="x",pady=12)
         for title,fn in [("Запуск",self.start),("Остановить",self.stop),("Добавить проект",self.project),("Приглашение",self.invite),("Устройства",self.devices)]:
             ttk.Button(bar,text=title,command=fn).pack(side="left",padx=2)
-        self.log=tk.Text(f,height=8,wrap="word"); self.log.pack(fill="both",expand=True)
+        logbar=ttk.Frame(f); logbar.pack(fill="x",pady=(0,5))
+        ttk.Label(logbar,text="Журнал Host").pack(side="left")
+        ttk.Button(logbar,text="Сохранить журнал",command=self.save_log).pack(side="right",padx=2)
+        ttk.Button(logbar,text="Копировать всё",command=self.copy_log_all).pack(side="right",padx=2)
+        ttk.Button(logbar,text="Копировать выделенное",command=self.copy_log_selection).pack(side="right",padx=2)
+        logframe=ttk.Frame(f); logframe.pack(fill="both",expand=True)
+        scrollbar=ttk.Scrollbar(logframe,orient="vertical")
+        self.log=tk.Text(logframe,height=10,wrap="word",state="disabled",
+                         font=("Consolas",10),yscrollcommand=scrollbar.set,exportselection=False)
+        scrollbar.configure(command=self.log.yview)
+        scrollbar.pack(side="right",fill="y"); self.log.pack(side="left",fill="both",expand=True)
+        self.log.bind("<Control-KeyPress>",self.log_shortcut)
+        self.log.bind("<Button-3>",self.log_context)
+        self.log.bind("<Button-1>",lambda event:self.log.focus_set(),add="+")
         root.protocol("WM_DELETE_WINDOW",self.close)
     def entry(self,parent,value):
         field=ttk.Entry(parent,textvariable=value); field.pack(fill="x")
@@ -66,8 +79,54 @@ class App:
         field.bind("<Control-KeyPress>",shortcut,add="+")
         field.bind("<Button-3>",context,add="+")
         return field
+    def select_log_all(self):
+        self.log.focus_set()
+        self.log.tag_add("sel","1.0","end-1c")
+        return "break"
+    def put_clipboard(self,text):
+        if text:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+    def copy_log_all(self):
+        self.put_clipboard(self.log.get("1.0","end-1c"))
+        return "break"
+    def copy_log_selection(self):
+        if self.log.tag_ranges("sel"):
+            self.put_clipboard(self.log.get("sel.first","sel.last"))
+        return "break"
+    def log_shortcut(self,event):
+        key=event.keysym.lower()
+        if os.name=="nt":
+            key={65:"a",67:"c"}.get(event.keycode,key)
+        if key=="a": return self.select_log_all()
+        if key=="c": return self.copy_log_selection()
+    def log_context(self,event):
+        self.log.focus_set()
+        menu=tk.Menu(self.log,tearoff=False)
+        menu.add_command(label="Копировать выделенное",command=self.copy_log_selection,
+                         state="normal" if self.log.tag_ranges("sel") else "disabled")
+        menu.add_command(label="Копировать всё",command=self.copy_log_all)
+        menu.add_command(label="Выделить всё",command=self.select_log_all)
+        menu.add_separator()
+        menu.add_command(label="Сохранить журнал...",command=self.save_log)
+        try: menu.tk_popup(event.x_root,event.y_root)
+        finally: menu.grab_release()
+        return "break"
+    def save_log(self):
+        path=filedialog.asksaveasfilename(parent=self.root,title="Сохранить журнал Host",
+                                         initialfile="nova-host-log.txt",defaultextension=".txt",
+                                         filetypes=[("Текстовый файл","*.txt"),("Все файлы","*.*")])
+        if path:
+            try: Path(path).write_text(self.log.get("1.0","end-1c"),encoding="utf-8")
+            except OSError as exc: messagebox.showerror("Nova AI Host",str(exc),parent=self.root)
     def cmd(self,*args): return subprocess.run([sys.executable,"-m","host.cli",*args],capture_output=True,text=True,encoding="utf-8",errors="replace")
-    def output(self,text): self.log.insert("end",text+"\n"); self.log.see("end")
+    def output(self,text):
+        at_bottom=self.log.yview()[1]>=0.999
+        selected=bool(self.log.tag_ranges("sel"))
+        self.log.configure(state="normal")
+        try: self.log.insert("end",text+"\n")
+        finally: self.log.configure(state="disabled")
+        if at_bottom and not selected: self.log.see("end")
     def init(self): return self.cmd("init","--provider",self.provider.get())
     def remember(self):
         try: save_gui_settings({k:getattr(self,k).get() for k in GUI_KEYS})
@@ -79,10 +138,10 @@ class App:
         if r.returncode:return self.output(r.stderr)
         args=["serve","--bind",self.bind.get(),"--port",self.port.get()]
         if self.cert.get() and self.key.get(): args+=["--cert",self.cert.get(),"--key",self.key.get()]
-        self.process=subprocess.Popen([sys.executable,"-m","host.cli",*args],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace")
+        self.process=subprocess.Popen([sys.executable,"-u","-m","host.cli",*args],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",env={**os.environ,"PYTHONIOENCODING":"utf-8"})
         proc=self.process
         def reader():
-            for line in proc.stdout:self.root.after(0,self.output,line.strip())
+            for line in proc.stdout:self.root.after(0,self.output,line.rstrip("\r\n"))
         threading.Thread(target=reader,daemon=True).start()
     def stop(self):
         if self.process and self.process.poll() is None:self.process.terminate();self.output("Host остановлен; активные задания будут отмечены прерванными при запуске.")
