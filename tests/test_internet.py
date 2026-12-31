@@ -165,6 +165,34 @@ class InternetTests(unittest.TestCase):
         cancel=threading.Event();cancel.set()
         with self.assertRaises(InterruptedError): internet.call("get_weather",{"city":"Омск"},cancel)
 
+    def test_image_creation_does_not_search(self):
+        for prompt in ("Сгенерируй изображение дома деревянного в лесу", "Создай картинку", "Нарисуй дом", "Можешь сгенерировать фото леса?"):
+            self.assertTrue(internet.image_creation_request(prompt),prompt)
+        for prompt in ("Найди фото дома в лесу", "Напиши промпт для генерации изображения", "Создай код", "Нарисуй график температуры"):
+            self.assertFalse(internet.image_creation_request(prompt),prompt)
+        class Fake:
+            def complete(self,*args): raise AssertionError("Must not call text model for unavailable image generation")
+        with tempfile.TemporaryDirectory() as d:
+            store=Store(Path(d)/"db.sqlite")
+            runtime=Runtime(store,{},Fake())
+            job,_=store.create_job({"request_id":"image","mode":"chat","model":"fixture","prompt":"Сгенерируй изображение дома деревянного в лесу"})
+            with patch("host.internet.call") as call:
+                status,answer=runtime.run(job,threading.Event())
+            self.assertEqual(status,"completed")
+            self.assertIn("не подключена",answer)
+            call.assert_not_called()
+
+    def test_unrelated_cjk_search_result(self):
+        item={"url":"https://example.org/a","title":"完全不相关的中文文章","snippet":"完全不相关的中文内容"}
+        other={"url":"https://example.org/b","title":"Деревянные дома","snippet":"Деревянный дом в лесу"}
+        with patch.dict("os.environ",{},clear=True),patch("host.internet._duckduckgo",return_value=[other]),patch("host.internet._bing",return_value=[item]):
+            result=internet.search("Деревянный дом в лесу")
+            self.assertEqual([x["url"] for x in result["results"]],[other["url"]])
+            self.assertTrue(internet._language_relevant("Переведи китайские иероглифы",item))
+        with patch("host.internet._fetch",return_value="<rss><channel/></rss>") as fetch:
+            internet._bing("Деревянный дом")
+            self.assertEqual(fetch.call_args.args[1]["setlang"],"ru")
+
     def test_fast_weather_parser(self):
         for prompt in ("Погода в Омске", "какая погода в омске сегодня?", "Погода Омск", "Погода в Омске на неделю", "Погода сегодня в Омске"):
             self.assertEqual(internet.simple_weather_request(prompt)["city"],"Омск")
