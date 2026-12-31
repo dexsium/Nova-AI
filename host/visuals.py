@@ -39,10 +39,10 @@ def weather_card(result):
         days.append({"day":name,"high":at("temperature_2m_max",i),"low":at("temperature_2m_min",i),"code":at("weather_code",i)})
     code=numeric(current.get("weather_code"))
     return {"type":"weather","title":str(location.get("name") or "Погода"),
-            "subtitle":str(current.get("time","")).replace("T"," ")+" · "+str(result.get("timezone") or ""),
+            "subtitle":" · ".join(filter(None,[str(current.get("time") or "").replace("T"," "),str(result.get("timezone") or "")])),
             "temperature":numeric(current.get("temperature_2m")),"feelsLike":numeric(current.get("apparent_temperature")),
             "weatherCode":int(code) if code is not None else None,"humidity":numeric(current.get("relative_humidity_2m")),
-            "wind":numeric(current.get("wind_speed_10m")),"days":days,"source":"Open-Meteo · прогноз модели погоды"}
+            "wind":numeric(current.get("wind_speed_10m")),"days":days,"source":str(result.get("source") or "Источник не указан")+" · прогноз погоды"}
 
 def append_cards(text,cards):
     return "\n\n".join(["~~~nova-visual\n"+json.dumps(card,ensure_ascii=False,allow_nan=False)+"\n~~~" for card in cards]+([text] if text else []))
