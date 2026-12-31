@@ -1,0 +1,182 @@
+import json,threading,queue,time,uuid,base64
+from pathlib import Path
+from host.store import now,pack
+from host.provider import Provider
+from agent.tools import Tools,schemas,safe_path,read_text
+BASE=Path(__file__).resolve().parent.parent
+TERMINAL={"completed","needs_review","failed","cancelled","interrupted","length"}
+class Runtime:
+    def __init__(self,store,config,provider=None):
+        self.store=store; self.config=config
+        self.provider=provider or Provider(config["provider_url"],config.get("api_key",""))
+        self.items=queue.Queue(maxsize=64); self.cancels={}; self.lock=threading.Lock()
+        self.store.recover()
+        self.skills={}
+        for directory in [BASE/"skills",*map(Path,config.get("skill_dirs",[]))]:
+            if directory.is_dir():
+                for item in directory.iterdir():
+                    try:
+                        f=safe_path(directory,item.name+"/SKILL.md")
+                        self.skills[item.name]=read_text(f)
+                    except (ValueError,PermissionError,OSError,UnicodeError): pass
+        threading.Thread(target=self.worker,daemon=True).start()
+    def project(self,pid):
+        obj=self.config.get("projects",{}).get(pid)
+        if not obj: raise ValueError("Unknown project")
+        return obj
+    def submit(self,req):
+        for key in ("request_id","prompt","model"):
+            if not isinstance(req.get(key),str) or not req[key].strip(): raise ValueError("Missing "+key)
+        if len(req["prompt"])>100000 or len(req["request_id"])>128 or len(req["model"])>200: raise ValueError("Input limit")
+        if req.get("mode") not in ("chat","code","analysis","audit","plan"): raise ValueError("Invalid mode")
+        if req["mode"]!="chat": self.project(req.get("project"))
+        options=req.get("options",{})
+        if not isinstance(options,dict): raise ValueError("Invalid options")
+        for field,low,high in (("temperature",0,2),("top_p",0,1),("max_tokens",1,32768)):
+            if field in options and (not isinstance(options[field],(int,float)) or not low<=options[field]<=high): raise ValueError("Invalid "+field)
+        attachments=options.get("attachments",[])
+        if not isinstance(attachments,list) or len(attachments)>4: raise ValueError("Attachment limit")
+        for a in attachments:
+            if not isinstance(a,dict) or not isinstance(a.get("name"),str) or not isinstance(a.get("data"),str): raise ValueError("Invalid attachment")
+            if a.get("mime") not in ("image/png","image/jpeg","image/webp","text/plain","application/json"): raise ValueError("Unsupported attachment")
+            raw=base64.b64decode(a["data"],validate=True)
+            if len(raw)>1500000: raise ValueError("Attachment too large")
+            if a["mime"] in ("text/plain","application/json"): raw.decode("utf-8")
+            else:
+                if not (raw.startswith(b"\x89PNG\r\n\x1a\n") if a["mime"]=="image/png" else raw.startswith(b"\xff\xd8") if a["mime"]=="image/jpeg" else raw.startswith(b"RIFF") and raw[8:12]==b"WEBP"): raise ValueError("Invalid image")
+        with self.lock:
+            if self.items.full(): raise ValueError("Queue full")
+            job,fresh=self.store.create_job(req)
+            if fresh:
+                cancel=threading.Event(); self.cancels[job["id"]]=cancel
+                self.store.event(job["id"],"status",{"status":"queued"})
+                self.items.put_nowait((job,cancel))
+        return job
+    def stop(self,jid):
+        with self.lock:
+            if jid in self.cancels: self.cancels[jid].set(); return True
+        return False
+    def notify(self,jid,status):
+        from host.push import enabled,send
+        if not enabled(): return
+        def deliver():
+            for row in self.store.query("SELECT p.token FROM push_tokens p JOIN devices d ON d.id=p.device WHERE d.revoked=0"):
+                try:
+                    code=send(row["token"],jid,status)
+                    self.store.event(jid,"push",{"status_code":code})
+                except Exception:
+                    self.store.event(jid,"push",{"error":"APNs delivery unavailable"})
+        threading.Thread(target=deliver,daemon=True).start()
+    def status(self,jid,status):
+        self.store.execute("UPDATE jobs SET status=?,updated=? WHERE id=?",(status,now(),jid))
+        self.store.event(jid,"status",{"status":status})
+    def approval(self,jid,action,cancel):
+        aid=str(uuid.uuid4())
+        self.store.execute("INSERT INTO approvals VALUES(?,?,?,?,?)",(aid,jid,pack(action),"pending",now()))
+        self.status(jid,"waiting"); self.store.event(jid,"approval",{"id":aid,"action":action}); self.notify(jid,"waiting")
+        end=time.monotonic()+300
+        while not cancel.is_set() and time.monotonic()<end:
+            s=self.store.query("SELECT status FROM approvals WHERE id=?",(aid,))[0]["status"]
+            if s!="pending":
+                self.status(jid,"running"); return s=="approved"
+            cancel.wait(.3)
+        self.store.execute("UPDATE approvals SET status='cancelled' WHERE id=? AND status='pending'",(aid,))
+        if cancel.is_set(): raise InterruptedError()
+        self.status(jid,"running"); return False
+    def worker(self):
+        while True:
+            job,cancel=self.items.get()
+            jid=job["id"]; timer=threading.Timer(self.config.get("job_timeout",1800),cancel.set); timer.start()
+            try:
+                if cancel.is_set(): raise InterruptedError()
+                self.status(jid,"running")
+                status,result=self.run(job,cancel)
+                self.store.finish(jid,status,result); self.notify(jid,status)
+            except InterruptedError: self.store.finish(jid,"cancelled","")
+            except Exception as e:
+                if cancel.is_set(): self.store.finish(jid,"cancelled","")
+                else:
+                    self.store.event(jid,"error",{"message":str(e)[:400]})
+                    self.store.finish(jid,"failed",""); self.notify(jid,"failed")
+            finally:
+                timer.cancel()
+                with self.lock: self.cancels.pop(jid,None)
+                self.items.task_done()
+    def run(self,job,cancel):
+        jid=job["id"]
+        pending=[]; last_flush=time.monotonic()
+        def flush():
+            nonlocal last_flush
+            for kind,text in pending:self.store.event(jid,kind,{"text":text})
+            pending.clear(); last_flush=time.monotonic()
+        def emit(kind,payload):
+            if kind in ("content","reasoning_content"):
+                text=payload["text"]
+                if pending and pending[-1][0]==kind:pending[-1]=(kind,pending[-1][1]+text)
+                else:pending.append((kind,text))
+                if time.monotonic()-last_flush>=.15 or sum(len(v) for _,v in pending)>4096:flush()
+            else:
+                flush();self.store.event(jid,kind,payload)
+        rows=self.store.query("SELECT role,content FROM messages WHERE chat=? ORDER BY id DESC LIMIT 100",(job["chat"],))
+        messages=[]; size=0
+        for row in rows:
+            size+=len(row["content"])
+            if size>self.config.get("context_chars",250000): break
+            messages.insert(0,row)
+        opts=json.loads(job["options"]); attachments=opts.get("attachments",[])
+        if attachments and messages:
+            parts=[{"type":"text","text":messages[-1]["content"]}]
+            for a in attachments:
+                if a["mime"].startswith("image/"): parts.append({"type":"image_url","image_url":{"url":"data:"+a["mime"]+";base64,"+a["data"]}})
+                else: parts.append({"type":"text","text":"\nAttachment "+a["name"]+":\n"+base64.b64decode(a["data"]).decode()[:100000]})
+            messages[-1]["content"]=parts
+        toolset=None; tools=[]
+        instructions="Ты Nova AI, отвечай на русском. Не выдумывай результаты инструментов."
+        if job["mode"]!="chat":
+            project=self.project(job["project"])
+            mode=project.get("mode","read_only")
+            if job["mode"] in ("analysis","audit","plan"): mode="read_only"
+            toolset=Tools(project,self.skills,mode,lambda a:self.approval(jid,a,cancel),cancel,emit)
+            tools=schemas()
+            instructions+="\nРаботай только с предоставленными инструментами. При программировании сначала изучи код, составь план, исправь, проведи сборку и тесты, проверь результаты повторно. Не утверждай, что проверка выполнена, без результатов. Не повторяй отклонённые действия."
+            if "iterative-code-engineer" in self.skills and job["mode"]=="code":
+                instructions+="\n"+self.skills["iterative-code-engineer"]; emit("skill",{"name":"iterative-code-engineer"})
+            for path in [*map(Path,self.config.get("instruction_files",[])),Path(project["path"])/"AGENTS.md"]:
+                try:
+                    if path.is_file() and not path.is_symlink() and path.stat().st_size<=64000: instructions+="\n"+path.read_text(encoding="utf-8")
+                except (OSError,UnicodeError): pass
+        messages.insert(0,{"role":"system","content":instructions})
+        limit=self.config.get("max_iterations",32); calls=0; last=""
+        for i in range(limit):
+            if cancel.is_set(): raise InterruptedError()
+            if len(pack(messages))>max(9000000,self.config.get("context_chars",250000)*8): return "needs_review","Достигнут лимит контекста."
+            try: msg,finish,stats=self.provider.complete(messages,job["model"],tools,cancel,emit,opts)
+            finally: flush()
+            if stats: emit("statistics",stats)
+            messages.append(msg); last=msg.get("content") or last
+            if finish=="length": return "length",last
+            tc=msg.get("tool_calls",[])
+            if not tc:
+                if toolset and job["mode"]=="code":
+                    configured=self.project(job["project"]).get("commands",{})
+                    required={k for k,p in (("run_tests","test"),("build_project","build")) if p in configured}
+                    verified=bool(toolset.plan and required and all(toolset.checks.get(k)==0 for k in required))
+                    emit("summary",{"changed_files":sorted(toolset.changes),"checks":toolset.checks,"verified":verified})
+                    return ("completed" if verified else "needs_review"),last
+                if toolset and not calls: return "needs_review",last
+                return "completed",last
+            if not toolset: return "failed","Модель запросила недоступный инструмент."
+            for call in tc:
+                calls+=1
+                if calls>self.config.get("max_tools",100): return "needs_review","Достигнут лимит инструментов."
+                name=call["function"]["name"]; cid=call["id"]
+                emit("tool_start",{"id":cid,"name":name})
+                try:
+                    args=json.loads(call["function"]["arguments"])
+                    value=toolset.call(name,args)
+                    result={"ok":not isinstance(value,dict) or value.get("exit_code",0)==0,"result":value}
+                except InterruptedError: raise
+                except Exception as e: result={"ok":False,"error":str(e)[:1000]}
+                emit("tool_result",{"id":cid,"name":name,**result})
+                messages.append({"role":"tool","tool_call_id":cid,"content":pack(result)[:100000]})
+        return "needs_review",last or "Достигнут лимит итераций."

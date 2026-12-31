@@ -1,0 +1,15 @@
+# VPS: replace public keys, keep private key only on this node.
+[Interface]
+Address = 10.89.0.1/24
+ListenPort = 51820
+PrivateKey = VPS_PRIVATE_KEY
+
+[Peer]
+# Windows Host
+PublicKey = WINDOWS_PUBLIC_KEY
+AllowedIPs = 10.89.0.2/32
+
+[Peer]
+# iPhone
+PublicKey = IPHONE_PUBLIC_KEY
+AllowedIPs = 10.89.0.3/32

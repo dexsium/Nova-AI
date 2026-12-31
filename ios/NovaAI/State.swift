@@ -1,0 +1,163 @@
+import SwiftUI
+import UniformTypeIdentifiers
+import UIKit
+@MainActor final class NovaState: ObservableObject {
+    @Published var endpoints:[Endpoint] = []
+    @Published var current:Endpoint?
+    @Published var connected=false
+    @Published var strata=false
+    @Published var models:[ModelInfo]=[]
+    @Published var model=""
+    @Published var chats:[Chat]=[]
+    @Published var jobs:[Job]=[]
+    @Published var projects:[Project]=[]
+    @Published var approvals:[Approval]=[]
+    @Published var messages:[Message]=[]
+    @Published var activeChat:String?
+    @Published var activeJob:Job?
+    @Published var events:[AgentEvent]=[]
+    @Published var error=""
+    @Published var skills:[String]=[]
+    @Published var devices:[Device]=[]
+    @Published var metrics:Metrics?
+    @Published var gpuHistory:[Double]=[]
+    @Published var mode="chat"
+    @Published var project:String?
+    @Published var temperature=0.7
+    @Published var maxTokens=4096
+    @Published var attachments:[Attachment]=[]
+    @Published var busy=false
+    private var api:API?
+    private var watcher:Task<Void,Never>?
+    init() {
+        if let d=UserDefaults.standard.data(forKey:"hosts"), let list=try? JSONDecoder().decode([Endpoint].self,from:d) { endpoints=list }
+        if let first=endpoints.first { select(first) }
+    }
+    func select(_ endpoint:Endpoint) {
+        watcher?.cancel(); current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[]; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil
+        guard let token=Keychain.get(endpoint.host_id) else { error="Компьютер не сопряжён"; return }
+        do { api=try API(endpoint:endpoint,token:token); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
+    }
+    func pair(_ invite:Invitation) async {
+        guard invite.expires>Date().timeIntervalSince1970 else { error="Приглашение истекло"; return }
+        await pair(address:invite.address,invitation:invite.invitation,expected:invite.host_id,fingerprint:invite.fingerprint)
+    }
+    func pair(address:String,invitation:String,expected:String?=nil,fingerprint:String?=nil) async {
+        busy=true;defer {busy=false}
+        do {
+            let provisional=Endpoint(host_id:expected ?? "",address:address,fingerprint:fingerprint)
+            let client=try API(endpoint:provisional,token:nil)
+            let response:PairResponse=try await client.get("/v1/pair",body:["invitation":invitation,"name":UIDevice.current.name])
+            guard expected==nil || expected==response.host_id else { throw APIError(message:"Идентификатор компьютера не совпадает") }
+            let ep=Endpoint(host_id:response.host_id,address:address,fingerprint:fingerprint)
+            try Keychain.save(response.token,for:ep.host_id)
+            endpoints.removeAll {$0.id==ep.id}; endpoints.insert(ep,at:0)
+            UserDefaults.standard.set(try JSONEncoder().encode(endpoints),forKey:"hosts")
+            select(ep)
+        } catch { self.error=error.localizedDescription }
+    }
+    func disconnect() {
+        watcher?.cancel(); api=nil; connected=false
+        if let ep=current { Keychain.delete(ep.id); endpoints.removeAll {$0.id==ep.id}; UserDefaults.standard.set(try? JSONEncoder().encode(endpoints),forKey:"hosts") }
+        current=nil; activeChat=nil; messages=[];events=[];chats=[];jobs=[]
+    }
+    private var cacheURL:URL? {
+        guard let id=current?.id else {return nil}
+        let folder=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
+        try? FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        return folder.appendingPathComponent("chats-"+id+".json")
+    }
+    private func loadCache() {
+        if let u=cacheURL,let d=try? Data(contentsOf:u),let v=try? JSONDecoder().decode([Chat].self,from:d) {chats=v}
+    }
+    func refresh() async {
+        guard let api else {return}
+        do {
+            let status:HostStatus=try await api.get("/v1/status")
+            guard status.host_id==current?.id else {throw APIError(message:"Неверный Host")}
+            connected=true;strata=status.strata;models=status.models
+            if !models.contains(where:{$0.id==model}) {model=models.first?.id ?? ""}
+            chats=try await api.get("/v1/chats"); jobs=try await api.get("/v1/jobs");projects=try await api.get("/v1/projects")
+            approvals=try await api.get("/v1/approvals")
+            if let u=cacheURL,let d=try? JSONEncoder().encode(chats) {try? d.write(to:u,options:[.atomic,.completeFileProtection])}
+        } catch {connected=false; self.error=error.localizedDescription}
+    }
+    private func messageCache(_ chat:String)->URL? {
+        guard let host=current?.id else{return nil}
+        let folder=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
+        return folder.appendingPathComponent("messages-"+host+"-"+chat+".json")
+    }
+    private func saveMessages(_ chat:String) {
+        if let u=messageCache(chat),let d=try? JSONEncoder().encode(messages){try? d.write(to:u,options:[.atomic,.completeFileProtection])}
+    }
+    func updateChat(_ id:String,fields:[String:Any]) async {
+        guard let api else{return}
+        do{let _:JSONValue=try await api.get("/v1/chats/"+id+"/update",body:fields);await refresh()}catch{self.error=error.localizedDescription}
+    }
+    func newChat() {watcher?.cancel();activeChat=nil;activeJob=nil;messages=[];events=[]}
+    func open(_ chat:Chat) async {
+        newChat();activeChat=chat.id
+        if let u=messageCache(chat.id),let d=try? Data(contentsOf:u),let v=try? JSONDecoder().decode([Message].self,from:d){messages=v}
+        guard let api else{return}
+        do {
+            messages=try await api.get("/v1/chats/"+chat.id+"/messages");saveMessages(chat.id)
+            if let job=jobs.first(where:{$0.chat==chat.id && !$0.terminal}) {watch(job)}
+        } catch {self.error=error.localizedDescription}
+    }
+    func send(_ prompt:String) async {
+        guard let api,!model.isEmpty,!prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {error="Выберите доступную модель";return}
+        if mode != "chat" && project==nil {error="Выберите рабочий проект";return}
+        busy=true;defer {busy=false}
+        var body:[String:Any]=["request_id":UUID().uuidString,"prompt":prompt,"model":model,"mode":mode,"options":["temperature":temperature,"max_tokens":maxTokens,"attachments":attachments.map{["name":$0.name,"mime":$0.mime,"data":$0.data.base64EncodedString()]}]]
+        if let activeChat {body["chat"]=activeChat}
+        if let project,mode != "chat" {body["project"]=project}
+        do {
+            let job:Job=try await api.get("/v1/jobs",body:body);activeChat=job.chat;attachments=[]
+            messages=try await api.get("/v1/chats/"+job.chat+"/messages");saveMessages(job.chat);watch(job)
+        } catch {self.error=error.localizedDescription}
+    }
+    func watch(_ job:Job) {
+        watcher?.cancel();activeJob=job;events=[]
+        watcher=Task { [weak self] in
+            guard let self,let api=self.api else{return}
+            var delay:Double=0.5
+            while !Task.isCancelled {
+                do {
+                    try await api.stream(job.id,after:self.events.last?.seq ?? 0) { event in
+                        if self.activeJob?.id==job.id && event.seq > (self.events.last?.seq ?? 0) {self.events.append(event);if event.kind=="approval"{Task{self.approvals=(try? await api.get("/v1/approvals")) ?? self.approvals}}}
+                    }
+                    let updated:Job=try await api.get("/v1/jobs/"+job.id);self.activeJob=updated
+                    self.approvals=try await api.get("/v1/approvals")
+                    if updated.terminal {
+                        if self.activeChat==updated.chat {self.messages=(try? await api.get("/v1/chats/"+updated.chat+"/messages")) ?? self.messages;self.saveMessages(updated.chat)}
+                        await self.refresh();return
+                    }
+                    delay=0.5
+                } catch {
+                    if Task.isCancelled{return}
+                    self.connected=false;delay=min(10,delay*2)
+                }
+                try? await Task.sleep(for:.seconds(delay))
+            }
+        }
+    }
+    func stop(_ id:String) async {guard let api else{return}; do {let _:JSONValue=try await api.get("/v1/jobs/"+id+"/cancel",body:[:])}catch {self.error=error.localizedDescription}}
+    func resolve(_ id:String,_ approved:Bool) async {guard let api else{return};do {let _:JSONValue=try await api.get("/v1/approvals/"+id+"/resolve",body:["approved":approved]);approvals=try await api.get("/v1/approvals")}catch {self.error=error.localizedDescription}}
+    func files(_ project:String) async throws -> [String] {guard let api else{throw APIError(message:"Нет связи")};return try await api.get("/v1/projects/"+project+"/files")}
+    func file(_ project:String,_ path:String) async throws -> String {guard let api else{throw APIError(message:"Нет связи")};var c=URLComponents();c.queryItems=[URLQueryItem(name:"path",value:path)];let r:FileContent=try await api.get("/v1/projects/"+project+"/file?"+(c.percentEncodedQuery ?? ""));return r.content}
+    func monitor() async {guard let api else{return};do {metrics=try await api.get("/v1/metrics");if let v=metrics?.gpu.first?.utilization {gpuHistory.append(v);if gpuHistory.count>60 {gpuHistory.removeFirst()}}}catch{self.error=error.localizedDescription}}
+    func registerPush() async {guard let api,let token=UserDefaults.standard.string(forKey:"apnsToken") else{return};do{let _:JSONValue=try await api.get("/v1/push",body:["token":token])}catch{self.error=error.localizedDescription}}
+    func openPushJob() async {guard let api,let id=UserDefaults.standard.string(forKey:"pushJob") else{return};do{let job:Job=try await api.get("/v1/jobs/"+id);activeChat=job.chat;watch(job);UserDefaults.standard.removeObject(forKey:"pushJob")}catch{self.error=error.localizedDescription}}
+    func settings() async {guard let api else{return};do {devices=try await api.get("/v1/devices");skills=try await api.get("/v1/skills")}catch{self.error=error.localizedDescription}}
+    func revoke(_ id:String) async {guard let api else{return};do {let _:JSONValue=try await api.get("/v1/devices/"+id+"/revoke",body:[:]);await settings()}catch{self.error=error.localizedDescription}}
+    func addFile(_ url:URL) {
+        let scoped=url.startAccessingSecurityScopedResource();defer{if scoped{url.stopAccessingSecurityScopedResource()}}
+        guard attachments.count<4,let data=try? Data(contentsOf:url),data.count<=1_500_000 else {error="Файл слишком большой или превышен лимит вложений";return}
+        let type=UTType(filenameExtension:url.pathExtension)
+        let mime=type?.preferredMIMEType ?? "text/plain"
+        let accepted=["image/png","image/jpeg","image/webp","text/plain","application/json"]
+        if accepted.contains(mime) {attachments.append(Attachment(name:url.lastPathComponent,mime:mime,data:data))}
+        else if String(data:data,encoding:.utf8) != nil {attachments.append(Attachment(name:url.lastPathComponent,mime:"text/plain",data:data))}
+        else {error="Поддерживаются текстовые файлы и изображения"}
+    }
+}
