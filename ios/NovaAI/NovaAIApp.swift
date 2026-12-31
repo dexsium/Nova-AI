@@ -38,9 +38,10 @@ struct RootView:View {
                     }.tint(NovaPalette.accent)
                     .onChange(of: state.project) { _, project in if project != nil { selection = 0; historyRevision += 1 } }
                     .accessibilityHidden(historyOpen)
-                    .blur(radius: historyOpen && !reduceTransparency ? 8 : 0, opaque: true)
+                    .allowsHitTesting(!historyOpen)
+                    .blur(radius: historyOpen && !reduceTransparency ? 14 : 0, opaque: true)
                     if historyOpen {
-                        Color.black.opacity(0.25).ignoresSafeArea()
+                        Color.black.opacity(0.10).ignoresSafeArea()
                             .onTapGesture { historyOpen = false }
                             .accessibilityHidden(true)
                             .transition(.opacity).zIndex(1)
@@ -61,18 +62,16 @@ struct RootView:View {
                                 historyOpen = false
                                 selection = 3
                             })
-                            .frame(width: min(geo.size.width * 0.88, 400), height: geo.size.height)
+                            .frame(width: geo.size.width, height: geo.size.height)
                             .background {
                                 if reduceTransparency {
-                                    NovaPalette.canvas.ignoresSafeArea(edges: [.top, .bottom])
+                                    NovaPalette.canvas.ignoresSafeArea()
                                 } else {
                                     Rectangle().fill(.ultraThinMaterial)
-                                        .overlay(NovaPalette.canvas.opacity(0.70))
-                                        .ignoresSafeArea(edges: [.top, .bottom])
+                                        .overlay(NovaPalette.canvas.opacity(0.45))
+                                        .ignoresSafeArea()
                                 }
                             }
-                            .overlay(alignment: .trailing) { Rectangle().fill(NovaPalette.line).frame(width: 1).ignoresSafeArea(edges: [.top, .bottom]) }
-                            .shadow(color: .black.opacity(0.22), radius: 18, x: 8)
                             .contentShape(Rectangle())
                             .offset(x: drawerOffset)
                             .simultaneousGesture(
@@ -413,7 +412,8 @@ struct ChatView: View {
                 .font(.body).lineLimit(1...6)
                 .focused($composerFocused)
                 .padding(.horizontal, 5)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .padding(.top, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
                 .simultaneousGesture(TapGesture().onEnded { composerFocused = true })
                 .accessibilityIdentifier("nova.composer")
@@ -425,7 +425,8 @@ struct ChatView: View {
                 Rectangle().fill(NovaPalette.line).frame(width: 1, height: 23)
                 modelMenu
                 Color.clear
-                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44)
+                    .frame(height: 44)
+                    .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
                     .onTapGesture { composerFocused = false }
                 if composerFocused {
