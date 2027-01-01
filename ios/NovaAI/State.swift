@@ -3,6 +3,25 @@ import UniformTypeIdentifiers
 import UIKit
 import PDFKit
 import Network
+// A display buffer is independent of transport batches. Unicode extended graphemes stay intact.
+struct NovaTypingBuffer {
+    private var pending:[Character]=[]
+    private var offset=0
+    private var batchRate=1
+    var count:Int { pending.count-offset }
+    mutating func append(_ text:String) { pending.append(contentsOf:text); batchRate=max(batchRate,(count+39)/40) }
+    mutating func take() -> String {
+        guard count>0 else { return "" }
+        // About 30 frames/s: one grapheme at low speed, adaptive catch-up for bursts.
+        let n=min(count,batchRate)
+        let chunk=String(pending[offset..<(offset+n)])
+        offset+=n
+        if offset==pending.count { pending.removeAll(keepingCapacity:true); offset=0; batchRate=1 }
+        else if offset>2048 { pending.removeFirst(offset); offset=0 }
+        return chunk
+    }
+    mutating func reset() { pending.removeAll(); offset=0; batchRate=1 }
+}
 @MainActor final class NovaState: ObservableObject {
     @Published var endpoints:[Endpoint] = []
     @Published var current:Endpoint?
@@ -44,6 +63,8 @@ import Network
     @Published var pairingError=""
     private var api:API?
     private var watcher:Task<Void,Never>?
+    private var typingTask:Task<Void,Never>?
+    private var typingBuffer=NovaTypingBuffer()
     private let networkMonitor = NWPathMonitor()
     private var preferRemote = false
     private var refreshTask: Task<Void,Never>?
@@ -70,7 +91,7 @@ import Network
     deinit { networkMonitor.cancel(); reconnectTask?.cancel(); refreshTask?.cancel() }
     func select(_ endpoint:Endpoint) {
         guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return}
-        watcher?.cancel(); reconnectTask?.cancel(); reconnectTask=nil; reconnectDelay=3; api=nil; current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;metricsError="";availablePlugins=[];selectedPlugin=nil;attachments=[]
+        watcher?.cancel();resetTyping(); reconnectTask?.cancel(); reconnectTask=nil; reconnectDelay=3; api=nil; current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;metricsError="";availablePlugins=[];selectedPlugin=nil;attachments=[]
         guard let token=Keychain.get(endpoint.host_id) else { error="Компьютер не сопряжён"; return }
         do { api=try API(endpoint:endpoint,token:token,preferRemote:preferRemote); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
     }
@@ -113,7 +134,7 @@ import Network
     }
     func disconnect() {
         guard outgoingBody == nil else{error="Сначала повтори отправку или убери неотправленное сообщение.";return}
-        watcher?.cancel(); reconnectTask?.cancel(); reconnectTask=nil; api=nil; connected=false
+        watcher?.cancel();resetTyping(); reconnectTask?.cancel(); reconnectTask=nil; api=nil; connected=false
         if let ep=current { Keychain.delete(ep.id); endpoints.removeAll {$0.id==ep.id}; UserDefaults.standard.set(try? JSONEncoder().encode(endpoints),forKey:"hosts") }
         current=nil; activeChat=nil; messages=[];events=[];liveContent="";chats=[];jobs=[];selectedPlugin=nil;availablePlugins=[];attachments=[]
     }
@@ -237,7 +258,7 @@ import Network
         guard let api else{return}
         do{let _:JSONValue=try await api.get("/v1/chats/"+id+"/update",body:fields);await refresh()}catch{self.error=error.localizedDescription}
     }
-    func newChat() {guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return};watcher?.cancel();activeChat=nil;activeJob=nil;messages=[];events=[];liveContent="";project=nil;selectedPlugin=nil;attachments=[]}
+    func newChat() {guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return};watcher?.cancel();resetTyping();activeChat=nil;activeJob=nil;messages=[];events=[];liveContent="";project=nil;selectedPlugin=nil;attachments=[]}
     func open(_ chat:Chat) async {
         guard outgoingBody == nil else{error="Сначала повтори отправку или убери неотправленное сообщение.";return}
         newChat();activeChat=chat.id
@@ -290,8 +311,24 @@ import Network
             messages=withImages(rows,chat:job.chat);saveMessages(job.chat)
         } catch {connectionDetail="Сообщение принято. Восстанавливаем историю."}
     }
+    private func resetTyping() {
+        typingTask?.cancel();typingTask=nil;typingBuffer.reset()
+    }
+    private func enqueueText(_ text:String, jobID:String) {
+        typingBuffer.append(text)
+        guard typingTask == nil else { return }
+        typingTask=Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.activeJob?.id==jobID else {return}
+                let chunk=self.typingBuffer.take()
+                guard !chunk.isEmpty else {self.typingTask=nil;return}
+                self.liveContent+=chunk
+                try? await Task.sleep(for:.milliseconds(33))
+            }
+        }
+    }
     func watch(_ job:Job) {
-        watcher?.cancel();activeJob=job;events=[];liveContent=""
+        watcher?.cancel();resetTyping();activeJob=job;events=[];liveContent=""
         watcher=Task { [weak self] in
             guard let self,let api=self.api else{return}
             var delay:Double=0.5
@@ -303,7 +340,7 @@ import Network
                         if !Task.isCancelled,self.activeJob?.id==job.id,event.seq > (self.events.last?.seq ?? 0) {
                             self.connected=true
                             self.events.append(event)
-                            if event.kind=="content" { self.liveContent += event.text }
+                            if event.kind=="content" { self.enqueueText(event.text,jobID:job.id) }
                             if event.kind=="approval" { Task { self.approvals=(try? await api.get("/v1/approvals")) ?? self.approvals } }
                         }
                     }
@@ -327,11 +364,18 @@ import Network
                         if self.activeChat==updated.chat {
                             let finalMessages:[Message]=try await api.get("/v1/chats/"+updated.chat+"/messages")
                             guard !Task.isCancelled,self.activeJob?.id==job.id,self.activeChat==updated.chat else{return}
+                            // Drain received characters before swapping to the canonical final response.
+                            let deadline=ContinuousClock.now.advanced(by:.seconds(2))
+                            while self.typingBuffer.count>0 && ContinuousClock.now<deadline {
+                                try await Task.sleep(for:.milliseconds(33))
+                                guard !Task.isCancelled,self.activeJob?.id==job.id,self.activeChat==updated.chat else{return}
+                            }
+                            self.resetTyping()
                             self.messages=self.withImages(finalMessages,chat:updated.chat)
                             self.saveMessages(updated.chat)
                         }
                         // Keep the live answer visible until the final message is ready.
-                        self.activeJob=updated
+                        self.resetTyping(); self.activeJob=updated
                         self.liveContent=""
                         await self.refresh();return
                     }

@@ -127,7 +127,7 @@ class Runtime:
                     print(f"[Speed] {label}: {time.monotonic()-round_started:.2f}s from model request",flush=True)
                 if pending and pending[-1][0]==kind:pending[-1]=(kind,pending[-1][1]+text)
                 else:pending.append((kind,text))
-                if kind not in first_stream_kinds or time.monotonic()-last_flush>=.15 or sum(len(v) for _,v in pending)>4096:
+                if kind not in first_stream_kinds or time.monotonic()-last_flush>=.05 or sum(len(v) for _,v in pending)>4096:
                     first_stream_kinds.add(kind); flush()
             else:
                 flush();self.store.event(jid,kind,payload)
@@ -175,6 +175,7 @@ class Runtime:
         if web_enabled:
             instructions+="\nОтвечай с конкретного результата, без отчёта о внутренних инструментах, если поиск не провалился. Для свежих цен и сравнений используй прочитанные страницы из pages, различай скидки и дату. Если страниц нет, вызывай web_extract только с адресами из web_search. Для наглядного запроса о вещах, объектах, местах, фотографиях вызывай image_search, если изображений ещё нет. Host сам добавит реальные фотографии: не придумывай URL картинок. Для сравнений товаров можешь выдать products с title, value (только цена с источником), subtitle, url и imageUrl ровно из данных images. Для карт вызывай locate_places с публичным названием места. Host сам добавит карту; не создавай координаты самостоятельно. Не изображай непроверенные результаты как подтверждённые."
         if plugin=="get_weather": instructions+="\nПользователь выбрал плагин Погода. Вызови get_weather для указанного города; если город не указан, уточни его. Не выдавай прогноз без данных инструмента."
+        instructions+="\nAnswer directly, without narrating the search process. Do not append standalone Sources or Search sources sections in any language. Keep useful evidence links inline or on cards. For comparisons use one products block with one item per model, exact model name and verified price, then a compact Markdown table if useful. Do not repeat prices or generate per-trim cards. Use only verified image URLs matching the item."
         messages.insert(0,{"role":"system","content":instructions})
         limit=self.config.get("max_iterations",32); calls=0; last=""; cards=[]; sources=[]; weather_cache={}; weather_cards=set()
         searched=False; weather_checked=False; search_cache={}; media=[]; research_done=False
@@ -194,13 +195,15 @@ class Runtime:
                         from concurrent.futures import ThreadPoolExecutor
                         if search_client.configured():
                             variants=internet._query_variants(args["query"])[:3]
+                            if internet._MODEL_GROUP.search(job["prompt"]) and internet.public_query(job["prompt"]):
+                                variants=internet._query_variants(job["prompt"])[:3]
                             def lookup(q):
                                 rows=[r for r in value["results"] if internet._relevance(q,r) is not None]
                                 rows.sort(key=lambda r:-internet._relevance(q,r))
                                 found=search_client.research(q,[r["url"] for r in rows[:2]],True,rows[:2])
                                 images=found.get("images",[])
                                 if len(variants)>1 and images:
-                                    images=[{**images[0],"title":q[:100]}]
+                                    images=images[:1]
                                 return found.get("pages",[]),images
                             with ThreadPoolExecutor(max_workers=3) as pool:
                                 results=list(pool.map(lookup,variants))
@@ -234,15 +237,7 @@ class Runtime:
                     if city not in weather_cards: cards.append(card); weather_cards.add(city)
                     weather_checked=True
         def final(text):
-            if sources:
-                links=[]
-                for url in sources[:5]:
-                    parsed=urllib.parse.urlsplit(url)
-                    if parsed.scheme not in ("http","https") or not parsed.hostname or parsed.username or parsed.password: continue
-                    safe=urllib.parse.quote(url,safe=":/?&=;%#@+,$~-_.")
-                    if safe not in text: links.append("["+parsed.hostname+"]("+safe+")")
-                if links: text=(text or "")+"\n\n**Источники поиска:** "+" · ".join(links)
-            return visuals.with_media(visuals.append_cards(text or "",cards),media)
+            return visuals.with_media(visuals.append_cards(visuals.strip_source_sections(text or ""),cards),media)
         # A plain city weather query can be resolved before model inference.
         # Keep complex prompts, attachments, project context and explicit reasoning on the normal path.
         fast_weather=internet.simple_weather_request(job["prompt"]) if job["mode"]=="chat" and not attachments and not opts.get("reasoning_effort") and plugin!="web_search" else None

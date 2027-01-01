@@ -65,6 +65,17 @@ class RelayTests(unittest.TestCase):
                     await host.send(json.dumps({"type":"response","packet":reply}))
                     pair=self.decode((await pending)["packet"],self.invite["invitation"])[1]
                     self.assertTrue(self.store.authenticate(pair["token"]))
+                    # Keep one connection for multiple independently authenticated requests.
+                    async with connect(url) as cl:
+                        for _ in range(3):
+                            packet=request(self.host,pair["device_id"],"device",pair["token"],"/v1/ping")
+                            await cl.send(json.dumps({"type":"request","packet":packet,"keep_open":True}))
+                            received=json.loads(await host.recv())["packet"]
+                            reply=await asyncio.to_thread(self.bridge.handle,received)
+                            await host.send(json.dumps({"type":"response","packet":reply}))
+                            response=json.loads(await cl.recv())["packet"]
+                            self.assertEqual(self.decode(response,pair["token"]),(200,{"host_id":self.host}))
+
                 self.assertEqual((await phone(p))["error"],"host_offline")
         asyncio.run(run())
 

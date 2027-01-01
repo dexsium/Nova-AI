@@ -4,6 +4,27 @@ import CryptoKit
 @testable import NovaAI
 
 final class NovaAITests: XCTestCase {
+    func testTypingBufferPreservesTextAndSmoothsLargeBursts() {
+        var buffer=NovaTypingBuffer()
+        let text=String(repeating:"abc",count:180)+"\u{1F469}\u{200D}\u{1F4BB}"
+        buffer.append(text)
+        var output=buffer.take()
+        XCTAssertGreaterThan(output.count,0)
+        XCTAssertLessThan(output.count,text.count)
+        while buffer.count>0 { output+=buffer.take() }
+        XCTAssertEqual(output,text)
+        buffer.append("new");buffer.reset()
+        XCTAssertEqual(buffer.take(),"")
+    }
+    func testActivityUsesActualToolOutcome() throws {
+        let start=AgentEvent(seq:1,job:"j",kind:"tool_start",payload:["id":.string("x"),"name":.string("web_search")],created:1)
+        let failed=AgentEvent(seq:2,job:"j",kind:"tool_result",payload:["id":.string("x"),"name":.string("web_search"),"ok":.bool(false)],created:2)
+        XCTAssertTrue(NovaActivityStep.steps([start])[0].working)
+        let steps=NovaActivityStep.steps([start,failed])
+        XCTAssertEqual(steps.count,1)
+        XCTAssertFalse(steps[0].working)
+        XCTAssertEqual(steps[0].icon,"exclamationmark.circle")
+    }
     func testRelayRetriesOnlySafeOperations() {
         let disconnected=NSError(domain:NSPOSIXErrorDomain,code:57)
         XCTAssertTrue(NovaRelayClient.canRetry(disconnected,path:"/v1/jobs",body:["request_id":"stable"]))

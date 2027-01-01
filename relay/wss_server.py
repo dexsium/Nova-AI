@@ -26,7 +26,19 @@ class Broker:
             if first.get("type") == "host":
                 await self.host(ws, first)
             elif first.get("type") == "request":
-                await self.phone(ws, first.get("packet"))
+                packet=first.get("packet")
+                await self.phone(ws, packet)
+                # Opt-in sequential RPC channel: old clients retain single-request behavior.
+                if first.get("keep_open") is True and packet_valid(packet) and packet["kind"]=="device":
+                    identity=tuple(packet[k] for k in ("host","credential","kind"))
+                    deadline=asyncio.get_running_loop().time()+35
+                    while asyncio.get_running_loop().time()<deadline:
+                        remaining=deadline-asyncio.get_running_loop().time()
+                        next_message=json.loads(await asyncio.wait_for(ws.recv(),min(5,remaining)))
+                        if not isinstance(next_message,dict) or next_message.get("type")!="request": break
+                        nxt=next_message.get("packet")
+                        if not packet_valid(nxt) or tuple(nxt[k] for k in ("host","credential","kind"))!=identity: break
+                        await self.phone(ws,nxt)
             else: await ws.close(1008, "Invalid message")
         except (ConnectionClosed, ValueError, TypeError, asyncio.TimeoutError): pass
         finally:

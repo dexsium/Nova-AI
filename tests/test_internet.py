@@ -65,7 +65,7 @@ class InternetTests(unittest.TestCase):
             with patch("host.internet.call",return_value={"results":[{"url":"https://example.org/a","title":"A"}]}) as call:
                 status,answer=runtime.run(job,threading.Event())
             self.assertEqual(status,"completed")
-            self.assertIn("https://example.org/a",answer)
+            self.assertNotIn("https://example.org/a",answer)
             call.assert_called_once_with("web_search",{"query":"public topic"},unittest.mock.ANY)
 
     def test_selected_plugin_disabled(self):
@@ -220,7 +220,7 @@ class InternetTests(unittest.TestCase):
             with patch("host.internet.call",return_value=result) as call:
                 status,answer=runtime.run(job,threading.Event())
             self.assertEqual(status,"completed")
-            self.assertIn("https://example.org/a",answer)
+            self.assertNotIn("https://example.org/a",answer)
             self.assertEqual(call.call_args.args[1],{"query":"цены RTX 3080"})
         self.assertEqual(internet.explicit_search("Поищи в интернете пароль test"),(True,None))
         self.assertEqual(internet.explicit_search("Найди цены RTX 3080 в интернете"),(True,"цены RTX 3080"))

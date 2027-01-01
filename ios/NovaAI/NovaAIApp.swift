@@ -435,6 +435,9 @@ struct ChatView: View {
                             welcome.frame(minHeight: max(210, geo.size.height - 44))
                         }
                         ForEach(state.messages) { message in
+                            if let job=state.activeJob, job.terminal, message.role=="assistant", (message.created ?? 0)>=job.created, message.id==state.messages.last?.id {
+                                NovaActivityView(events:state.events,job:job)
+                            }
                             MessageView(message: message).simultaneousGesture(TapGesture().onEnded { composerFocused = false })
                         }
                         if let pending=state.outgoingMessage {
@@ -454,6 +457,7 @@ struct ChatView: View {
                         if state.busy && !running && state.outgoingMessage == nil { NovaThinking() }
                         if let job = state.activeJob {
                             if !job.terminal {
+                                NovaActivityView(events:state.events,job:job)
                                 let content = state.liveContent
                                 if !content.isEmpty {
                                     NovaMessageText(content: content)
@@ -463,19 +467,9 @@ struct ChatView: View {
                                 if let alert = activityAlert(job) {
                                     Label(alert, systemImage: "exclamationmark.circle")
                                         .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                                } else if showThinking(job, content: content) {
+                                } else if showThinking(job, content: content) && !state.events.contains(where: { $0.kind=="tool_start" || $0.kind=="tool_result" }) {
                                     NovaThinking()
                                 }
-                            }
-                            if (job.project != nil || job.status == "failed" || job.status == "needs_review") && state.events.contains(where: { $0.kind != "content" && $0.kind != "reasoning_content" }) {
-                                DisclosureGroup {
-                                    AgentLog(events: state.events, showContent: false)
-                                } label: {
-                                    Label("Ход работы", systemImage: "list.bullet.rectangle")
-                                        .font(.subheadline.weight(.medium))
-                                }
-                                .padding(14).background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 16))
-                                .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(NovaPalette.line) }
                             }
                             if job.terminal && job.status != "completed" {
                                 Label(statusTitle(job.status), systemImage: "info.circle")
@@ -1085,19 +1079,72 @@ struct HistoryView: View {
     }
 }
 func statusTitle(_ s:String)->String{["queued":"В очереди","running":"Выполняется","waiting":"Ожидает подтверждения","completed":"Завершено","needs_review":"Нужна проверка","failed":"Ошибка","cancelled":"Остановлено","interrupted":"Прервано","length":"Лимит ответа"][s] ?? s}
-struct AgentLog:View {
-    let events:[AgentEvent]
-    var showContent=true
-    var body:some View{
-        let content=events.filter{$0.kind=="content"}.map{$0.text}.joined()
-        VStack(alignment:.leading,spacing:8){
-            if showContent && !content.isEmpty {Text(content).textSelection(.enabled)}
-            ForEach(events.filter{$0.kind != "content" && $0.kind != "reasoning_content"}){event in
-                DisclosureGroup {Text(event.text).font(.caption.monospaced()).textSelection(.enabled)} label:{Label(["tool_start":"Инструмент","tool_result":"Результат","skill":"Навык","plan":"План","statistics":"Статистика","approval":"Подтверждение","summary":"Проверки","status":"Статус","error":"Ошибка"][event.kind] ?? event.kind,systemImage:"terminal").font(.subheadline)}
+struct NovaActivityStep: Identifiable {
+    let id:String
+    let label:String
+    let icon:String
+    let working:Bool
+    static func steps(_ events:[AgentEvent]) -> [Self] {
+        var rows:[Self]=[]
+        for event in events {
+            let name=event.payload["name"]?.string ?? ""
+            let id=event.payload["id"]?.string ?? String(event.seq)
+            let titles:[String:(String,String,String)]=[
+                "web_search":("Ищу информацию","Поиск выполнен","magnifyingglass"),
+                "web_extract":("Читаю страницы","Страницы прочитаны","doc.text"),
+                "image_search":("Ищу фотографии","Поиск фото завершён","photo"),
+                "get_weather":("Проверяю погоду","Запрос погоды завершён","cloud.sun"),
+                "locate_places":("Ищу места","Поиск мест завершён","map"),
+                "read_file":("Читаю файл","Файл прочитан","doc.text"),
+                "list_files":("Просматриваю файлы","Файлы просмотрены","folder")
+            ]
+            let t=titles[name] ?? ("Выполняю действие","Действие завершено","gearshape")
+            var step:Self?
+            if event.kind=="tool_start" { step=Self(id:id,label:t.0,icon:t.2,working:true) }
+            else if event.kind=="tool_result" {
+                let success:Bool
+                if case .bool(let ok)?=event.payload["ok"] { success=ok } else { success=false }
+                step=Self(id:id,label:success ? t.1 : "Запрос не удался",icon:success ? t.2 : "exclamationmark.circle",working:false)
             }
-            let reasoning=events.filter{$0.kind=="reasoning_content"}.map{$0.text}.joined()
-            if !reasoning.isEmpty {DisclosureGroup("Дополнительные данные модели"){Text(reasoning).font(.caption).textSelection(.enabled)}}
-        }.padding(12).background(NovaPalette.surface,in:RoundedRectangle(cornerRadius:16)).overlay { RoundedRectangle(cornerRadius:16).strokeBorder(NovaPalette.line) }
+            if let step {
+                if let i=rows.firstIndex(where:{$0.id==id}) {rows[i]=step} else {rows.append(step)}
+            }
+        }
+        return rows
+    }
+}
+struct NovaActivityView: View {
+    let events:[AgentEvent]
+    let job:Job
+    @State private var expanded=false
+    var body:some View {
+        let steps=NovaActivityStep.steps(events)
+        if !steps.isEmpty {
+            DisclosureGroup(isExpanded:$expanded) {
+                VStack(alignment:.leading,spacing:9) {
+                    ForEach(steps) { step in
+                        Label(step.label,systemImage:step.icon)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }.padding(.top,8)
+            } label: {
+                if job.terminal {
+                    let seconds=max(0,Int(job.updated-job.created))
+                    Label("Ход работы · "+(seconds>=60 ? "\(seconds/60) мин \(seconds%60) с" : "\(seconds) с"),systemImage:"clock")
+                        .font(.subheadline)
+                } else if let last=steps.last {
+                    HStack(spacing:8) {
+                        if last.working { ProgressView().controlSize(.small) }
+                        else { Image(systemName:last.icon) }
+                        Text(last.label).font(.subheadline)
+                    }
+                }
+            }
+            .foregroundStyle(.secondary)
+            .tint(.secondary)
+            .frame(maxWidth:.infinity,alignment:.leading)
+        }
     }
 }
 struct ApprovalView:View {

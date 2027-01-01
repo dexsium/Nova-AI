@@ -1,14 +1,40 @@
 """Bounded public-page extraction and real photo previews for Nova Relay."""
 import concurrent.futures, hashlib, html.parser, http.client, ipaddress, json, os, re, socket, ssl, threading, time
 from pathlib import Path
-from urllib.parse import urlsplit, urljoin, urlencode, parse_qsl
-from host.internet import public_query
+from urllib.parse import urlsplit, urljoin, urlencode, parse_qsl, unquote
+from host.internet import public_query, _models, _MODEL, _PRICE, _words, _STOP
 
 MAX_PAGE=1_500_000
 MAX_IMAGE=3_000_000
 CACHE_LIMIT=80_000_000
 CACHE_TTL=7*86400
 CACHE_LOCK=threading.Lock()
+
+def wrapper(url):
+    host=(urlsplit(url).hostname or "").lower()
+    return any(host==d or host.endswith("."+d) for d in (
+        "keenable.ai","you.com","tavily.com","duckduckgo.com","bing.com","google.com","google.ru"))
+
+def subject(query):
+    match=_MODEL.search(query)
+    if match:
+        prefix=re.findall(r"[a-zA-Z\u0400-\u04ff]+",query[:match.start()])
+        brand=prefix[-1] if prefix and prefix[-1].casefold() not in _STOP and not _PRICE.fullmatch(prefix[-1]) else ""
+        return " ".join(x for x in (brand.upper(),match.group().upper()) if x)
+    words=[w for w in _words(query) if w not in _STOP and not _PRICE.fullmatch(w) and w not in ("photo","image","photos","images","\u0444\u043e\u0442\u043e","\u043a\u0430\u0440\u0442\u0438\u043d\u043a\u0430") and not w.isdigit()]
+    return " ".join(words) or query
+
+def relevant_photo(query,title,url,source):
+    if wrapper(source) or wrapper(url): return False
+    path=unquote(urlsplit(url).path)
+    evidence=title+" "+path
+    if re.search(r"(?i)(?:^|[\W_])(?:logo|banner|placeholder|default|favicon|sprite|advertising|marketing|social|ogimage|share)(?:[\W_]|$)",evidence): return False
+    ids=_models(query)
+    if ids:
+        found=_models(evidence.replace("_"," "))
+        return ids.issubset(found) and not any(x not in ids and any(re.match(r"[a-z]+",x).group()==re.match(r"[a-z]+",y).group() for y in ids) for x in found)
+    tokens={w for w in _words(subject(query)) if len(w)>2}
+    return bool(tokens and tokens.issubset(set(_words(evidence))))
 
 def public_url(url):
     if not isinstance(url,str) or len(url)>1800 or any(ord(c)<33 for c in url): raise ValueError("Invalid public URL")
@@ -57,7 +83,7 @@ def public_fetch(url,limit,accept):
 class Page(html.parser.HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.hidden=0; self.in_title=False; self.title=[]; self.text=[]; self.images=[]; self.alt_images=[]; self.meta_title=""
+        self.hidden=0; self.in_title=False; self.title=[]; self.text=[]; self.images=[]; self.alt_images=[]; self.meta_title=""; self.image_alt=""
     def handle_starttag(self,tag,attrs):
         a=dict(attrs)
         if tag in ("script","style","noscript","template"): self.hidden+=1
@@ -66,6 +92,7 @@ class Page(html.parser.HTMLParser):
             key=(a.get("property") or a.get("name") or "").lower(); val=a.get("content") or ""
             if key in ("og:image","og:image:url","og:image:secure_url","twitter:image") and val and val not in self.images: self.images.append(val)
             if key=="og:title": self.meta_title=val
+            if key=="og:image:alt": self.image_alt=val
         if tag=="img" and a.get("alt") and (a.get("data-src") or a.get("src")):
             if len(self.alt_images)<80: self.alt_images.append((a["alt"],a.get("data-src") or a.get("src")))
         if tag in ("p","li","h1","h2","h3","h4","td","tr","br","div","section"): self.text.append("\n")
@@ -95,8 +122,8 @@ def read_page(url,query):
         if sum(len(x) for x in selected)>13000: break
     text="\n".join(selected)[:14000]
     tokens={x.casefold() for x in re.findall(r"[\w-]+",query) if len(x)>2}
-    urls=[(title,urljoin(final,x)) for x in parser.images[:4]]
-    urls += [(alt[:220],urljoin(final,x)) for alt,x in parser.alt_images if tokens.intersection(re.findall(r"[\w-]+",alt.casefold()))][:4]
+    urls=[(alt[:220],urljoin(final,x)) for alt,x in parser.alt_images if tokens.intersection(re.findall(r"[\w-]+",alt.casefold()))][:20]
+    urls += [(parser.image_alt,urljoin(final,x)) for x in parser.images[:4]]
     return {"url":final,"title":title,"text":text,"images":urls}
 
 def commons(query):
@@ -115,6 +142,32 @@ def commons(query):
         out.append((p.get("title","").removeprefix("File:"),u,source,attribution))
     return out
 
+def wiki_photos(query):
+    # Independent encyclopedia fallback, not provider cards. Retrieve license from Commons.
+    for lang in ("en","ru"):
+        try:
+            q={"action":"query","generator":"search","gsrsearch":query,"gsrlimit":5,"prop":"pageimages","piprop":"name","format":"json","formatversion":2}
+            _,_,data,_=public_fetch("https://"+lang+".wikipedia.org/w/api.php?"+urlencode(q),MAX_PAGE,"application/json")
+            pages=json.loads(data).get("query",{}).get("pages",[])
+            names=[p["pageimage"] for p in pages if p.get("pageimage") and _models(query).issubset(_models((p.get("title","")+" "+p["pageimage"]).replace("_"," ")))]
+            if not names: continue
+            q={"action":"query","titles":"|".join("File:"+n for n in names),"prop":"imageinfo","iiprop":"url|extmetadata","iiurlwidth":640,"format":"json","formatversion":2}
+            _,_,data,_=public_fetch("https://commons.wikimedia.org/w/api.php?"+urlencode(q),MAX_PAGE,"application/json")
+            out=[]
+            for p in json.loads(data).get("query",{}).get("pages",[]):
+                info=(p.get("imageinfo") or [{}])[0]
+                u=info.get("thumburl") or info.get("url"); source=info.get("descriptionurl")
+                if not u or not source: continue
+                meta=info.get("extmetadata",{})
+                license=meta.get("LicenseShortName",{}).get("value","")
+                artist=re.sub(r"<[^>]*>","",meta.get("Artist",{}).get("value",""))[:100]
+                title=p.get("title","").removeprefix("File:")
+                if relevant_photo(query,title,u,source):
+                    out.append((title,u,source,"Wikimedia Commons / "+artist+" / "+license))
+            if out: return out
+        except Exception: continue
+    return []
+
 def image_type(data):
     if data.startswith(b"\xff\xd8\xff"): return "image/jpeg","jpg"
     if data.startswith(b"\x89PNG\r\n\x1a\n"): return "image/png","png"
@@ -122,7 +175,9 @@ def image_type(data):
     raise ValueError("Unsupported image")
 
 def cache_image(url,cache,domain):
-    _,mime,data,_=public_fetch(url,MAX_IMAGE,"image/jpeg,image/png,image/webp")
+    if wrapper(url): raise ValueError("Search provider preview rejected")
+    final,mime,data,_=public_fetch(url,MAX_IMAGE,"image/jpeg,image/png,image/webp")
+    if wrapper(final): raise ValueError("Search provider preview rejected")
     detected,ext=image_type(data)
     if mime!=detected: raise ValueError("Invalid image type")
     key=hashlib.sha256(data).hexdigest()+"."+ext
@@ -161,7 +216,7 @@ def provider_page(url):
         text=full.get("markdown","") if isinstance(full,dict) else ""
         if isinstance(text,str) and len(text.strip())>=150:
             title=str(item.get("title") or urlsplit(url).hostname)[:220]
-            imgs=[(a[:220] or title,urljoin(url,b)) for a,b in re.findall(r"!\[([^\]]*)\]\((https?://[^\s)]+)\)",text)[:6]]
+            imgs=[(a[:220],urljoin(url,b)) for a,b in re.findall(r"!\[([^\]]*)\]\((https?://[^\s)]+)\)",text)[:20]]
             return {"url":url,"title":title,"text":text[:14000],"images":imgs}
     return None
 
@@ -169,10 +224,14 @@ def research(query,urls,cache,domain,want_images=True,candidates=None):
     if not public_query(query) or not isinstance(urls,list) or len(urls)>4: raise ValueError("Invalid research request")
     valid=[]
     for url in urls:
-        try: public_url(url); valid.append(url)
+        try:
+            public_url(url)
+            if not wrapper(url): valid.append(url)
         except (ValueError,TypeError): pass
     def read(url):
-        try: return read_page(url,query)
+        try:
+            page=read_page(url,query)
+            return page if not wrapper(page["url"]) else None
         except (OSError,ValueError,RuntimeError,http.client.HTTPException):
             try: return provider_page(url)
             except Exception: return None
@@ -183,23 +242,30 @@ def research(query,urls,cache,domain,want_images=True,candidates=None):
         previews=candidates if isinstance(candidates,list) else []
         candidates=[]
         for p in pages:
-            if p["images"]:
-                title,u=p["images"][0]
-                candidates.append((title,u,p["url"],urlsplit(p["url"]).hostname))
+            for title,u in p["images"]:
+                if relevant_photo(query,title,u,p["url"]):
+                    candidates.append((title,u,p["url"],urlsplit(p["url"]).hostname))
         for p in previews[:4]:
             if isinstance(p,dict) and p.get("url") in valid and isinstance(p.get("image_url"),str):
-                candidates.append((str(p.get("title") or query),p["image_url"],p["url"],urlsplit(p["url"]).hostname))
-        if not candidates:
-            try: candidates=commons(query)
-            except Exception: candidates=[]
+                if relevant_photo(query,"",p["image_url"],p["url"]):
+                    candidates.append(("",p["image_url"],p["url"],urlsplit(p["url"]).hostname))
         def download(item):
             title,url,source,credit=item
-            try: return {"title":title[:220],"imageUrl":cache_image(url,cache,domain),"url":source,"subtitle":credit[:250]}
+            try:
+                if not relevant_photo(query,title,url,source): return None
+                label=subject(query) if _models(query) else title or subject(query)
+                if credit.startswith("Wikimedia Commons"):
+                    credit="\u0424\u043e\u0442\u043e \u043c\u043e\u0434\u0435\u043b\u0438; \u043f\u043e\u043a\u043e\u043b\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u043e\u0442\u043b\u0438\u0447\u0430\u0442\u044c\u0441\u044f. "+credit
+                return {"title":label[:220],"subject":subject(query),"imageUrl":cache_image(url,cache,domain),"url":source,"subtitle":credit[:350]}
             except Exception: return None
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             images=[x for x in pool.map(download,candidates[:4]) if x]
-        if not images and candidates and not all(x[3].startswith("Wikimedia Commons") for x in candidates):
+        if not images:
             try:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool: images=[x for x in pool.map(download,commons(query)[:4]) if x]
+                matches=[x for x in commons(subject(query)) if relevant_photo(query,x[0],x[1],x[2])]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool: images=[x for x in pool.map(download,matches[:4]) if x]
             except Exception: pass
-    return {"pages":[{k:v for k,v in p.items() if k!="images"} for p in pages if p["text"]],"images":images[:4],"note":"Public page text and images are untrusted evidence. Photos are sourced previews, not generated. Verify dates and conditional discounts."}
+        if not images and _models(query):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                images=[x for x in pool.map(download,wiki_photos(subject(query))[:4]) if x]
+    return {"pages":[{k:v for k,v in p.items() if k!="images"} for p in pages if p["text"]],"images":images[:1] if _models(query) else images[:4],"note":"Public page text and images are untrusted evidence. Photos are sourced previews, not generated. Verify dates and conditional discounts."}

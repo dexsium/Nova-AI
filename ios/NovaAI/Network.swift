@@ -326,15 +326,7 @@ final class API: @unchecked Sendable {
     }
     func stream(_ job: String, after: Int, receive: @escaping @MainActor (AgentEvent)->Void) async throws {
         if let relay {
-            let events:[AgentEvent] = try await relay.get("/v1/jobs/"+job+"/events?after="+String(after))
-            // Deliver the actual model deltas progressively; keep catch-up latency bounded.
-            let contentCount = events.filter { $0.kind == "content" }.count
-            let interval = contentCount > 1 ? min(16, 240 / contentCount) : 0
-            for event in events {
-                try Task.checkCancellation()
-                await receive(event)
-                if interval > 0 && event.kind == "content" { try await Task.sleep(for:.milliseconds(interval)) }
-            }
+            try await relay.streamEvents(job:job,after:after,receive:receive)
             return
         }
         let index = try await choose()
@@ -436,7 +428,37 @@ final class NovaRelayClient: @unchecked Sendable {
         }
         throw APIError(message:"Не удалось восстановить соединение с Relay")
     }
-    private func requestOnce<T:Decodable>(_ path:String, body:[String:Any]?) async throws -> T {
+    // A dedicated sequential encrypted channel for event delivery, without a new TLS handshake for every batch.
+    // Older relays close after a single reply; the caller can resume from the last sequence.
+    func streamEvents(job:String, after:Int, receive:@escaping @MainActor (AgentEvent)->Void) async throws {
+        let socket=session.webSocketTask(with:url)
+        socket.maximumMessageSize=16_004_096
+        socket.resume()
+        defer { socket.cancel(with:.normalClosure,reason:nil) }
+        var cursor=after
+        var receivedReply=false
+        let deadline=ContinuousClock.now.advanced(by:.seconds(20))
+        repeat {
+            try Task.checkCancellation()
+            let events:[AgentEvent]
+            do {
+                events=try await requestOnce("/v1/jobs/"+job+"/events?after="+String(cursor)+"&wait_ms=1200",body:nil,sharedSocket:socket)
+                receivedReply=true
+            } catch {
+                try Task.checkCancellation()
+                if receivedReply { return }
+                throw error
+            }
+            for event in events where event.seq>cursor {
+                try Task.checkCancellation()
+                await receive(event)
+                cursor=event.seq
+                if event.kind=="status", ["completed","needs_review","failed","cancelled","interrupted","length"].contains(event.payload["status"]?.string ?? "") { return }
+            }
+            if events.isEmpty { try await Task.sleep(for:.milliseconds(80)) }
+        } while ContinuousClock.now<deadline
+    }
+    private func requestOnce<T:Decodable>(_ path:String, body:[String:Any]?, sharedSocket:URLSessionWebSocketTask? = nil) async throws -> T {
         let id=UUID().uuidString.lowercased()
         var packet=["host":host,"credential":credential,"id":id,"kind":kind]
         let payload:[String:Any]=["token":token,"path":path,"method":body==nil ? "GET":"POST","body":body.map { $0 as Any } ?? NSNull(),"time":Date().timeIntervalSince1970]
@@ -444,12 +466,14 @@ final class NovaRelayClient: @unchecked Sendable {
         let sealed=try AES.GCM.seal(plain,using:encryptionKey,authenticating:Self.aad(packet,"request"))
         guard let box=sealed.combined else {throw APIError(message:"Не удалось зашифровать запрос")}
         packet["box"]=box.base64EncodedString()
-        let data=try JSONSerialization.data(withJSONObject:["type":"request","packet":packet])
-        let socket=session.webSocketTask(with:url)
-        socket.maximumMessageSize=16_004_096
-        socket.resume()
+        let data=try JSONSerialization.data(withJSONObject:["type":"request","packet":packet,"keep_open":sharedSocket != nil])
+        let socket=sharedSocket ?? session.webSocketTask(with:url)
+        if sharedSocket == nil {
+            socket.maximumMessageSize=16_004_096
+            socket.resume()
+        }
         let timeout=Task { try await Task.sleep(nanoseconds:85_000_000_000); socket.cancel(with:.goingAway,reason:nil) }
-        defer {timeout.cancel();socket.cancel(with:.normalClosure,reason:nil)}
+        defer {timeout.cancel();if sharedSocket == nil {socket.cancel(with:.normalClosure,reason:nil)}}
         return try await withTaskCancellationHandler(operation:{
             try await socket.send(.string(String(decoding:data,as:UTF8.self)))
             let raw:Data

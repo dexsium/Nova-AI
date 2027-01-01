@@ -34,6 +34,29 @@ class ResearchTests(unittest.TestCase):
         self.assertIn("real.jpg",out)
         self.assertIn('"gallery"',out)
 
+    def test_reject_provider_banner_and_wrong_model(self):
+        self.assertFalse(research.relevant_photo("GAC GS8","GAC GS8","https://cards.keenable.ai/banner.png","https://cards.keenable.ai/q"))
+        self.assertFalse(research.relevant_photo("GAC GS8","GAC GS4","https://example.com/gs4.jpg","https://example.com/cars"))
+        self.assertTrue(research.relevant_photo("GAC GS8","GAC GS8","https://example.com/gs8.jpg","https://example.com/cars"))
+        self.assertEqual(research.subject("GAC GS8 price"),"GAC GS8")
+        with tempfile.TemporaryDirectory() as d:
+            with patch("relay.research.public_fetch",return_value=("https://cards.keenable.ai/banner.png","image/png",b"\x89PNG\r\n\x1a\nexample","utf-8")):
+                with self.assertRaises(ValueError):
+                    research.cache_image("https://example.com/photo",Path(d),"relay.example.com")
+
+    def test_comparison_photos_matched(self):
+        media=[{"title":"GAC "+x,"subject":"GAC "+x,"imageUrl":"https://relay.example.com/"+x+".jpg","url":"https://example.com/"+x} for x in ("GS4","GS8")]
+        body='Answer\n\n~~~nova-visual\n{"type":"products","items":[{"title":"GAC GS4","value":"100","imageUrl":"https://relay.example.com/GS8.jpg"},{"title":"GAC GS8","value":"200"}]}\n~~~'
+        out=visuals.with_media(body,media)
+        import json
+        block=json.loads(out.split("~~~nova-visual\n")[1].split("\n~~~")[0])
+        self.assertEqual([(i["title"],i["value"],i["imageUrl"].split("/")[-1]) for i in block["items"]],[("GAC GS4","100","GS4.jpg"),("GAC GS8","200","GS8.jpg")])
+
+    def test_no_source_footer(self):
+        text="Answer\n\n**\u0418\u0441\u0442\u043e\u0447\u043d\u0438\u043a\u0438:** [link](https://a.com)\n\n**\u0418\u0441\u0442\u043e\u0447\u043d\u0438\u043a\u0438 \u043f\u043e\u0438\u0441\u043a\u0430:** [link](https://b.com)"
+        self.assertEqual(visuals.strip_source_sections(text),"Answer")
+        self.assertEqual(visuals.strip_source_sections("Answer\n\n~~~\nSources: x\n~~~"),"Answer\n\n~~~\nSources: x\n~~~")
+
     def test_thumbnail_preserved(self):
         rows=parse_mcp({"structuredContent":{"results":[{"title":"Model","url":"https://example.com","thumbnail_url":"https://example.com/car.jpg"}]}})
         self.assertEqual(rows[0]["image_url"],"https://example.com/car.jpg")

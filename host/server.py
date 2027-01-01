@@ -9,7 +9,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self,address,runtime,cert=None,key=None):
         ip=ipaddress.ip_address(address[0])
         if not ip.is_loopback and not (cert and key): raise ValueError("TLS is required outside loopback")
-        self.runtime=runtime; self.remote_address=None
+        self.runtime=runtime; self.remote_address=None; self.tls_context=None
         if cert and key:
             try:
                 from relay.tunnel import load_settings
@@ -17,17 +17,28 @@ class Server(ThreadingHTTPServer):
                 if relay: self.remote_address=f"https://{relay['server']}:{relay['port']}"
             except (OSError,ValueError,KeyError,ImportError): pass
         self.rate={}; self.rate_lock=threading.Lock(); self.slots=threading.BoundedSemaphore(32)
-        super().__init__(address,Handler)
         if cert and key:
             ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.minimum_version=ssl.TLSVersion.TLSv1_2
-            ctx.load_cert_chain(cert,key); self.socket=ctx.wrap_socket(self.socket,server_side=True)
+            ctx.load_cert_chain(cert,key); self.tls_context=ctx
+        super().__init__(address,Handler)
     def process_request(self,request,address):
         if not self.slots.acquire(False):
             self.shutdown_request(request); return
         try: super().process_request(request,address)
         except BaseException: self.slots.release(); raise
     def process_request_thread(self,request,address):
-        try: super().process_request_thread(request,address)
+        try:
+            if self.tls_context is not None:
+                # Do not perform TLS handshakes in accept(): one slow or broken
+                # mobile/relay connection must not block all other Host clients.
+                try:
+                    request.settimeout(8)
+                    request=self.tls_context.wrap_socket(request,server_side=True,do_handshake_on_connect=False)
+                    request.do_handshake()
+                except OSError:
+                    self.shutdown_request(request)
+                    return
+            super().process_request_thread(request,address)
         finally: self.slots.release()
 class Handler(BaseHTTPRequestHandler):
     protocol_version="HTTP/1.1"
@@ -90,7 +101,17 @@ class Handler(BaseHTTPRequestHandler):
                     if not rows: return self.reply(404,{"error":"Not found"})
                     if len(parts)==4: return self.reply(200,rows[0])
                     after=max(0,int(q.get("after",["0"])[0]))
-                    if parts[4]=="events": return self.reply(200,s.events(jid,after))
+                    if parts[4]=="events":
+                        wait=min(2.0,max(0.0,int(q.get("wait_ms",["0"])[0])/1000))
+                        deadline=time.monotonic()+wait
+                        while True:
+                            events=s.events(jid,after)
+                            if events or time.monotonic()>=deadline: break
+                            if not s.authenticate(token[7:]): return self.reply(403,{"error":"Device revoked"})
+                            if s.query("SELECT status FROM jobs WHERE id=?",(jid,))[0]["status"] in TERMINAL:
+                                events=s.events(jid,after); break
+                            time.sleep(.05)
+                        return self.reply(200,events)
                     if parts[4]=="stream": return self.stream(jid,after,token[7:])
             if method=="POST":
                 b=self.body()
@@ -136,5 +157,5 @@ class Handler(BaseHTTPRequestHandler):
                 if status in TERMINAL and not rows: break
                 if time.monotonic()-heartbeat>5:
                     self.wfile.write(b": keep-alive\n\n"); self.wfile.flush(); heartbeat=time.monotonic()
-                time.sleep(.25)
+                time.sleep(.08)
         except (OSError,ConnectionError): pass
