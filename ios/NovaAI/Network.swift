@@ -376,6 +376,10 @@ struct RelayInvitation: Codable, Identifiable {
 
 // The VPS sees routing identifiers and encrypted envelopes only. The key is
 // derived locally from the one-time invitation or paired device token.
+private struct RelayTransientError: LocalizedError {
+    let message: String
+    var errorDescription: String? {message}
+}
 final class NovaRelayClient: @unchecked Sendable {
     let url:URL; let host:String; let credential:String; let kind:String; let token:String
     private let encryptionKey:SymmetricKey
@@ -396,11 +400,31 @@ final class NovaRelayClient: @unchecked Sendable {
     init(url:String,host:String,credential:String,kind:String,token:String) throws {
         guard Self.validURL(url),let u=URL(string:url),Self.validID(host),Self.validID(credential),["pair","device"].contains(kind),token.utf8.count>=40 else {throw APIError(message:"Некорректная настройка Nova Relay")}
         self.url=u; self.host=host; self.credential=credential; self.kind=kind; self.token=token; encryptionKey=Self.key(token)
-        let config=URLSessionConfiguration.ephemeral; config.timeoutIntervalForRequest=40; config.timeoutIntervalForResource=45
+        let config=URLSessionConfiguration.ephemeral; config.timeoutIntervalForRequest=90; config.timeoutIntervalForResource=100
         session=URLSession(configuration:config)
     }
     deinit { session.invalidateAndCancel() }
+    static func canRetry(_ error: Error, path: String, body: [String:Any]?) -> Bool {
+        guard body == nil || (path == "/v1/jobs" && body?["request_id"] is String) else{return false}
+        if error is RelayTransientError {return true}
+        let ns=error as NSError
+        if ns.domain==NSPOSIXErrorDomain {return [32,50,51,54,57,60,61,65].contains(ns.code)}
+        if ns.domain==NSURLErrorDomain {return [NSURLErrorTimedOut,NSURLErrorCannotConnectToHost,NSURLErrorNetworkConnectionLost,NSURLErrorNotConnectedToInternet,NSURLErrorCancelled,NSURLErrorCannotFindHost].contains(ns.code)}
+        return false
+    }
     func get<T:Decodable>(_ path:String, body:[String:Any]?=nil) async throws -> T {
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            do {return try await requestOnce(path,body:body)}
+            catch {
+                try Task.checkCancellation()
+                guard attempt<2,Self.canRetry(error,path:path,body:body) else{throw error}
+                try await Task.sleep(for:.milliseconds(500 * (attempt+1)))
+            }
+        }
+        throw APIError(message:"Не удалось восстановить соединение с Relay")
+    }
+    private func requestOnce<T:Decodable>(_ path:String, body:[String:Any]?) async throws -> T {
         let id=UUID().uuidString.lowercased()
         var packet=["host":host,"credential":credential,"id":id,"kind":kind]
         let payload:[String:Any]=["token":token,"path":path,"method":body==nil ? "GET":"POST","body":body.map { $0 as Any } ?? NSNull(),"time":Date().timeIntervalSince1970]
@@ -412,7 +436,7 @@ final class NovaRelayClient: @unchecked Sendable {
         let socket=session.webSocketTask(with:url)
         socket.maximumMessageSize=16_004_096
         socket.resume()
-        let timeout=Task { try await Task.sleep(nanoseconds:40_000_000_000); socket.cancel(with:.goingAway,reason:nil) }
+        let timeout=Task { try await Task.sleep(nanoseconds:85_000_000_000); socket.cancel(with:.goingAway,reason:nil) }
         defer {timeout.cancel();socket.cancel(with:.normalClosure,reason:nil)}
         return try await withTaskCancellationHandler(operation:{
             try await socket.send(.string(String(decoding:data,as:UTF8.self)))
@@ -425,6 +449,7 @@ final class NovaRelayClient: @unchecked Sendable {
             guard let response=try JSONSerialization.jsonObject(with:raw) as? [String:Any] else {throw APIError(message:"Некорректный ответ Relay")}
             if let error=response["error"] as? String {
                 let message:[String:String]=["host_offline":"Компьютер не в сети. Nova AI переподключится автоматически.","host_timeout":"Компьютер не ответил. Проверьте Nova AI Host.","relay_busy":"Relay занят, повторите позже.","host_rejected":"Компьютер отклонил запрос. Проверьте срок действия ссылки или привязку."]
+                if ["host_offline","host_timeout","relay_busy"].contains(error) {throw RelayTransientError(message:message[error] ?? error)}
                 throw APIError(message:message[error] ?? "Ошибка Nova Relay: "+error)
             }
             guard let reply=response["packet"] as? [String:String], ["host","credential","id","kind"].allSatisfy({reply[$0]==packet[$0]}),let encoded=reply["box"],let encrypted=Data(base64Encoded:encoded) else {throw APIError(message:"Ответ Relay не соответствует запросу")}

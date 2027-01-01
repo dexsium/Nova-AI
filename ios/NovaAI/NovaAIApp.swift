@@ -323,7 +323,7 @@ struct ChatView: View {
     private var running: Bool { state.activeJob.map { !$0.terminal } ?? false }
     private var hasImage: Bool { state.attachments.contains{$0.mime.hasPrefix("image/")} }
     private var canSend: Bool {
-        (!prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImage) && !state.busy && !importingPhotos && state.connected && !state.model.isEmpty
+        (!prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImage) && state.outgoingMessage == nil && !state.busy && !importingPhotos && state.connected && !state.model.isEmpty
     }
     private var connection: String {
         state.connected ? "Подключен" : (state.current?.relay_url != nil ? "Переподключение…" : "Нет соединения")
@@ -431,13 +431,27 @@ struct ChatView: View {
             GeometryReader { geo in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 24) {
-                        if state.messages.isEmpty && state.events.isEmpty && state.activeJob == nil && !state.busy {
+                        if state.messages.isEmpty && state.outgoingMessage == nil && state.events.isEmpty && state.activeJob == nil && !state.busy {
                             welcome.frame(minHeight: max(210, geo.size.height - 44))
                         }
                         ForEach(state.messages) { message in
                             MessageView(message: message).simultaneousGesture(TapGesture().onEnded { composerFocused = false })
                         }
-                        if state.busy && !running { NovaThinking() }
+                        if let pending=state.outgoingMessage {
+                            MessageView(message:pending)
+                            if state.outgoingFailure.isEmpty {
+                                Label("Отправка…",systemImage:"arrow.up.circle").font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.trailing)
+                            } else {
+                                VStack(alignment:.trailing,spacing:8) {
+                                    Text(state.outgoingFailure).font(.caption).foregroundStyle(.secondary)
+                                    HStack {
+                                        Button("Убрать"){state.discardOutgoing()}.buttonStyle(.bordered)
+                                        Button("Повторить"){Task{await state.retryOutgoing()}}.buttonStyle(.borderedProminent)
+                                    }
+                                }.frame(maxWidth:.infinity,alignment:.trailing)
+                            }
+                        }
+                        if state.busy && !running && state.outgoingMessage == nil { NovaThinking() }
                         if let job = state.activeJob {
                             if !job.terminal {
                                 let content = state.liveContent
@@ -479,6 +493,9 @@ struct ChatView: View {
                 .scrollDismissesKeyboard(.immediately)
                 .contentShape(Rectangle())
                 .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
+                .onChange(of: state.outgoingMessage != nil) { _,_ in
+                    if autoFollow && !composerFocused {proxy.scrollTo("end",anchor:.bottom)}
+                }
                 .onChange(of: state.messages.count) { _, _ in
                     if autoFollow && !composerFocused { proxy.scrollTo("end", anchor: .bottom) }
                 }

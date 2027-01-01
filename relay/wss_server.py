@@ -11,12 +11,17 @@ class Broker:
         self.online = {}
         self.pending = {}
         self.limit = asyncio.Semaphore(256)
+        self.handshakes = asyncio.Semaphore(128)
 
     async def handler(self, ws):
         try:
             if ws.request.path != "/v2/ws":
                 await ws.close(1008, "Invalid endpoint"); return
-            first = json.loads(await asyncio.wait_for(ws.recv(), 10))
+            if self.handshakes.locked():
+                await ws.close(1013, "Relay busy"); return
+            async with self.handshakes:
+                # Cellular photo uploads may need longer than a text request.
+                first = json.loads(await asyncio.wait_for(ws.recv(), 45))
             if not isinstance(first, dict): return
             if first.get("type") == "host":
                 await self.host(ws, first)

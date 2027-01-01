@@ -32,6 +32,10 @@ import Network
         didSet { UserDefaults.standard.set(reasoningEffort, forKey:"reasoningEffort") }
     }
     @Published var attachments:[Attachment]=[]
+    @Published private(set) var outgoingMessage:Message?
+    @Published private(set) var outgoingFailure=""
+    private var outgoingBody:[String:Any]?
+
     @Published var availablePlugins:[NovaPlugin]=[]
     @Published var selectedPlugin:NovaPlugin?
     @Published var busy=false
@@ -63,6 +67,7 @@ import Network
     }
     deinit { networkMonitor.cancel(); reconnectTask?.cancel(); refreshTask?.cancel() }
     func select(_ endpoint:Endpoint) {
+        guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return}
         watcher?.cancel(); reconnectTask?.cancel(); reconnectTask=nil; reconnectDelay=3; api=nil; current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;availablePlugins=[];selectedPlugin=nil;attachments=[]
         guard let token=Keychain.get(endpoint.host_id) else { error="Компьютер не сопряжён"; return }
         do { api=try API(endpoint:endpoint,token:token,preferRemote:preferRemote); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
@@ -105,6 +110,7 @@ import Network
         select(ep)
     }
     func disconnect() {
+        guard outgoingBody == nil else{error="Сначала повтори отправку или убери неотправленное сообщение.";return}
         watcher?.cancel(); reconnectTask?.cancel(); reconnectTask=nil; api=nil; connected=false
         if let ep=current { Keychain.delete(ep.id); endpoints.removeAll {$0.id==ep.id}; UserDefaults.standard.set(try? JSONEncoder().encode(endpoints),forKey:"hosts") }
         current=nil; activeChat=nil; messages=[];events=[];liveContent="";chats=[];jobs=[];selectedPlugin=nil;availablePlugins=[];attachments=[]
@@ -229,8 +235,9 @@ import Network
         guard let api else{return}
         do{let _:JSONValue=try await api.get("/v1/chats/"+id+"/update",body:fields);await refresh()}catch{self.error=error.localizedDescription}
     }
-    func newChat() {watcher?.cancel();activeChat=nil;activeJob=nil;messages=[];events=[];liveContent="";project=nil;selectedPlugin=nil;attachments=[]}
+    func newChat() {guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return};watcher?.cancel();activeChat=nil;activeJob=nil;messages=[];events=[];liveContent="";project=nil;selectedPlugin=nil;attachments=[]}
     func open(_ chat:Chat) async {
+        guard outgoingBody == nil else{error="Сначала повтори отправку или убери неотправленное сообщение.";return}
         newChat();activeChat=chat.id
         if let latest = jobs.filter({$0.chat == chat.id}).max(by: {$0.created < $1.created}), let id=latest.project, projects.contains(where: {$0.id == id}) { project=id }
         if let u=messageCache(chat.id),let d=try? Data(contentsOf:u),let v=try? JSONDecoder().decode([Message].self,from:d){messages=withImages(v,chat:chat.id)}
@@ -241,8 +248,7 @@ import Network
         } catch {self.error=error.localizedDescription}
     }
     func send(_ prompt:String) async {
-        guard let api,!model.isEmpty,!prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {error="Выберите доступную модель";return}
-        busy=true;defer {busy=false}
+        guard api != nil,!model.isEmpty,!prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,!busy,outgoingBody == nil else{return}
         let submitted=attachments
         var body:[String:Any]=["request_id":UUID().uuidString,"prompt":prompt,"model":model,"mode":project == nil ? "chat" : "auto","options":["temperature":temperature,"max_tokens":maxTokens,"attachments":submitted.map{["name":$0.name,"mime":$0.mime,"data":$0.data.base64EncodedString()]}]]
         if ["low","medium","high"].contains(reasoningEffort), var options=body["options"] as? [String:Any] {
@@ -251,18 +257,36 @@ import Network
         if let selectedPlugin, var options=body["options"] as? [String:Any] { options["plugin"]=selectedPlugin.rawValue;body["options"]=options }
         if let activeChat {body["chat"]=activeChat}
         if let project {body["project"]=project}
+        let images=submitted.filter{$0.mime.hasPrefix("image/")}.map{MessageImage(name:$0.name,mime:$0.mime,data:$0.data)}
+        // Move attachments to the transcript synchronously, before waiting for a network ACK.
+        outgoingBody=body;outgoingMessage=Message(id:-1,role:"user",content:prompt,images:images);outgoingFailure=""
+        attachments=[];selectedPlugin=nil
+        await retryOutgoing()
+    }
+    func discardOutgoing() {
+        guard !busy else{return}
+        outgoingBody=nil;outgoingMessage=nil;outgoingFailure=""
+    }
+    func retryOutgoing() async {
+        guard let api,let body=outgoingBody,let pending=outgoingMessage,!busy else{return}
+        busy=true;outgoingFailure="";defer{busy=false}
+        let job:Job
+        do {job=try await api.get("/v1/jobs",body:body)}
+        catch {outgoingFailure="Не удалось подтвердить отправку. Повтори отправку — сообщение не будет продублировано.";return}
+        guard self.api === api else{return}
+        activeChat=job.chat
+        let images=pending.images ?? []
+        do {try rememberImages(images,job:job)} catch {self.error="Не удалось сохранить фотографии в истории: "+error.localizedDescription}
+        var confirmed=pending;confirmed.created=job.created
+        // Keep the accepted message visible even if the following history GET fails.
+        if !messages.contains(where:{$0.role=="user" && $0.created==job.created}) {messages.append(confirmed)}
+        outgoingBody=nil;outgoingMessage=nil;outgoingFailure=""
+        watch(job)
         do {
-            let job:Job=try await api.get("/v1/jobs",body:body)
-            guard self.api === api else{return}
-            activeChat=job.chat
-            let images=submitted.filter{$0.mime.hasPrefix("image/")}.map{MessageImage(name:$0.name,mime:$0.mime,data:$0.data)}
-            do {try rememberImages(images,job:job)} catch {self.error="Не удалось сохранить фотографии в истории: "+error.localizedDescription}
-            let sentIDs=Set(submitted.map(\.id));attachments.removeAll{sentIDs.contains($0.id)};selectedPlugin=nil
-            defer {if self.api === api && self.activeChat==job.chat {watch(job)}}
             let rows:[Message]=try await api.get("/v1/chats/"+job.chat+"/messages")
-            guard self.api === api,self.activeChat==job.chat else{return}
+            guard self.api === api,self.activeChat==job.chat,self.activeJob?.id==job.id,self.activeJob?.terminal==false else{return}
             messages=withImages(rows,chat:job.chat);saveMessages(job.chat)
-        } catch {self.error=error.localizedDescription}
+        } catch {connectionDetail="Сообщение принято. Восстанавливаем историю."}
     }
     func watch(_ job:Job) {
         watcher?.cancel();activeJob=job;events=[];liveContent=""
@@ -317,7 +341,7 @@ import Network
     func addImage(_ image:UIImage, name:String) {
         guard attachments.count<4 else { error="Можно прикрепить не более четырёх файлов";return }
         guard image.size.width>0,image.size.height>0 else { error="Некорректное изображение";return }
-        // Normalize orientation and strip camera metadata; fit the Host's 1.5 MB limit.
+        // Normalize orientation and strip camera metadata; Keep uploads compact for mobile WebSocket connections.
         for maxSide in [1600.0,1200.0,800.0,480.0] {
             let scale=min(1,CGFloat(maxSide)/max(image.size.width,image.size.height))
             let size=CGSize(width:max(1,image.size.width*scale),height:max(1,image.size.height*scale))
@@ -327,7 +351,7 @@ import Network
                 image.draw(in:CGRect(origin:.zero,size:size))
             }
             for quality in [0.85,0.65,0.45] {
-                if let data=resized.jpegData(compressionQuality:quality),data.count<=1_500_000 {
+                if let data=resized.jpegData(compressionQuality:quality),data.count<=650_000 {
                     attachments.append(Attachment(name:name+".jpg",mime:"image/jpeg",data:data));return
                 }
             }

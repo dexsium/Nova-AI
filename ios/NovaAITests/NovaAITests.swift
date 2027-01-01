@@ -4,6 +4,15 @@ import CryptoKit
 @testable import NovaAI
 
 final class NovaAITests: XCTestCase {
+    func testRelayRetriesOnlySafeOperations() {
+        let disconnected=NSError(domain:NSPOSIXErrorDomain,code:57)
+        XCTAssertTrue(NovaRelayClient.canRetry(disconnected,path:"/v1/jobs",body:["request_id":"stable"]))
+        XCTAssertTrue(NovaRelayClient.canRetry(disconnected,path:"/v1/chats",body:nil))
+        XCTAssertFalse(NovaRelayClient.canRetry(disconnected,path:"/v1/pair",body:[:]))
+        XCTAssertFalse(NovaRelayClient.canRetry(disconnected,path:"/v1/jobs",body:[:]))
+        XCTAssertFalse(NovaRelayClient.canRetry(NSError(domain:NSURLErrorDomain,code:NSURLErrorServerCertificateUntrusted),path:"/v1/jobs",body:["request_id":"stable"]))
+    }
+
     func testSentImageHistoryMatchesExactUserMessage() throws {
         let photo=MessageImage(name:"camera.jpg",mime:"image/jpeg",data:Data([1,2,3]))
         let saved=SentImages(job:"job-1",created:100.125,prompt:"same",images:[photo])
