@@ -24,6 +24,8 @@ import Network
     @Published var skills:[String]=[]
     @Published var devices:[Device]=[]
     @Published var metrics:Metrics?
+    @Published private(set) var metricsError=""
+    private var monitoring=false
     @Published var gpuHistory:[Double]=[]
     @Published var project:String?
     @Published var temperature=0.7
@@ -68,7 +70,7 @@ import Network
     deinit { networkMonitor.cancel(); reconnectTask?.cancel(); refreshTask?.cancel() }
     func select(_ endpoint:Endpoint) {
         guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return}
-        watcher?.cancel(); reconnectTask?.cancel(); reconnectTask=nil; reconnectDelay=3; api=nil; current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;availablePlugins=[];selectedPlugin=nil;attachments=[]
+        watcher?.cancel(); reconnectTask?.cancel(); reconnectTask=nil; reconnectDelay=3; api=nil; current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;metricsError="";availablePlugins=[];selectedPlugin=nil;attachments=[]
         guard let token=Keychain.get(endpoint.host_id) else { error="Компьютер не сопряжён"; return }
         do { api=try API(endpoint:endpoint,token:token,preferRemote:preferRemote); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
     }
@@ -293,8 +295,10 @@ import Network
         watcher=Task { [weak self] in
             guard let self,let api=self.api else{return}
             var delay:Double=0.5
+            var lastStatusCheck=Date.distantPast
             while !Task.isCancelled {
                 do {
+                    let previousCount=self.events.count
                     try await api.stream(job.id,after:self.events.last?.seq ?? 0) { event in
                         if !Task.isCancelled,self.activeJob?.id==job.id,event.seq > (self.events.last?.seq ?? 0) {
                             self.connected=true
@@ -303,7 +307,20 @@ import Network
                             if event.kind=="approval" { Task { self.approvals=(try? await api.get("/v1/approvals")) ?? self.approvals } }
                         }
                     }
+                    guard !Task.isCancelled,self.activeJob?.id==job.id else{return}
+                    if api.isRelay {
+                        let fresh=self.events.dropFirst(previousCount)
+                        let terminal=fresh.contains { $0.kind == "status" && ["completed","needs_review","failed","cancelled","interrupted","length"].contains($0.payload["status"]?.string ?? "") }
+                        // Poll only events while generating; do not make every delta wait for status and approval queries.
+                        if fresh.count >= 200 || (!terminal && Date().timeIntervalSince(lastStatusCheck)<4) {
+                            self.connected=true
+                            delay=fresh.isEmpty ? 0.35 : 0.12
+                            try await Task.sleep(for:.seconds(delay))
+                            continue
+                        }
+                    }
                     let updated:Job=try await api.get("/v1/jobs/"+job.id)
+                    lastStatusCheck=Date()
                     guard !Task.isCancelled,self.activeJob?.id==job.id else{return}
                     self.connected=true
                     if updated.terminal {
@@ -319,8 +336,8 @@ import Network
                         await self.refresh();return
                     }
                     self.activeJob=updated
-                    self.approvals=try await api.get("/v1/approvals")
-                    delay=api.isRelay ? 1 : 0.5
+                    if !api.isRelay { self.approvals=try await api.get("/v1/approvals") }
+                    delay=api.isRelay ? 0.2 : 0.5
                 } catch {
                     if Task.isCancelled{return}
                     self.connected=false;delay=min(10,delay*2)
@@ -333,8 +350,20 @@ import Network
     func resolve(_ id:String,_ approved:Bool) async {guard let api else{return};do {let _:JSONValue=try await api.get("/v1/approvals/"+id+"/resolve",body:["approved":approved]);approvals=try await api.get("/v1/approvals")}catch {self.error=error.localizedDescription}}
     func files(_ project:String) async throws -> [String] {guard let api else{throw APIError(message:"Нет связи")};return try await api.get("/v1/projects/"+project+"/files")}
     func file(_ project:String,_ path:String) async throws -> String {guard let api else{throw APIError(message:"Нет связи")};var c=URLComponents();c.queryItems=[URLQueryItem(name:"path",value:path)];let r:FileContent=try await api.get("/v1/projects/"+project+"/file?"+(c.percentEncodedQuery ?? ""));return r.content}
-    func monitor() async {guard let api else{return};do {metrics=try await api.get("/v1/metrics");if let v=metrics?.gpu.first?.utilization {gpuHistory.append(v);if gpuHistory.count>60 {gpuHistory.removeFirst()}}}catch{self.error=error.localizedDescription}}
-    func registerPush() async {guard let api,let token=UserDefaults.standard.string(forKey:"apnsToken") else{return};do{let _:JSONValue=try await api.get("/v1/push",body:["token":token])}catch{self.error=error.localizedDescription}}
+    func monitor() async {
+        guard let api,!monitoring else{return}
+        monitoring=true;defer{monitoring=false}
+        do {
+            let currentMetrics:Metrics=try await api.get("/v1/metrics")
+            guard self.api === api,!Task.isCancelled else{return}
+            metrics=currentMetrics;metricsError=""
+            if let v=currentMetrics.gpu.first?.utilization {gpuHistory.append(v);if gpuHistory.count>60 {gpuHistory.removeFirst()}}
+        } catch {
+            guard self.api === api,!Task.isCancelled else{return}
+            metricsError="Не удалось обновить показатели. Повторяем автоматически."
+        }
+    }
+    func registerPush() async {guard let api,let token=UserDefaults.standard.string(forKey:"apnsToken") else{return};do{let _:JSONValue=try await api.get("/v1/push",body:["token":token])}catch{/* Next registration may retry; do not interrupt chat. */}}
     func openPushJob() async {guard let api,let id=UserDefaults.standard.string(forKey:"pushJob") else{return};do{let job:Job=try await api.get("/v1/jobs/"+id);activeChat=job.chat;watch(job);UserDefaults.standard.removeObject(forKey:"pushJob")}catch{self.error=error.localizedDescription}}
     func settings() async {guard let api, connected || !api.isRelay else{return};do {devices=try await api.get("/v1/devices");skills=try await api.get("/v1/skills")}catch{self.error=error.localizedDescription}}
     func revoke(_ id:String) async {guard let api else{return};do {let _:JSONValue=try await api.get("/v1/devices/"+id+"/revoke",body:[:]);await settings()}catch{self.error=error.localizedDescription}}

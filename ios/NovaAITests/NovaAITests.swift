@@ -11,6 +11,10 @@ final class NovaAITests: XCTestCase {
         XCTAssertFalse(NovaRelayClient.canRetry(disconnected,path:"/v1/pair",body:[:]))
         XCTAssertFalse(NovaRelayClient.canRetry(disconnected,path:"/v1/jobs",body:[:]))
         XCTAssertFalse(NovaRelayClient.canRetry(NSError(domain:NSURLErrorDomain,code:NSURLErrorServerCertificateUntrusted),path:"/v1/jobs",body:["request_id":"stable"]))
+        let tls=NSError(domain:NSURLErrorDomain,code:NSURLErrorSecureConnectionFailed)
+        XCTAssertTrue(NovaRelayClient.canRetry(tls,path:"/v1/metrics",body:nil))
+        XCTAssertFalse(NovaRelayClient.canRetry(tls,path:"/v1/pair",body:[:]))
+        XCTAssertFalse(NovaRelayClient.canRetry(NSError(domain:NSURLErrorDomain,code:NSURLErrorServerCertificateHasBadDate),path:"/v1/metrics",body:nil))
     }
 
     func testSentImageHistoryMatchesExactUserMessage() throws {

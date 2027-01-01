@@ -1180,7 +1180,13 @@ struct ComputerView: View {
                                 }
                             }
                         }
-                    } else { ProgressView("Получение показателей").frame(maxWidth:.infinity).padding(.top,40) }
+                    } else if state.metricsError.isEmpty { ProgressView("Получение показателей").frame(maxWidth:.infinity).padding(.top,40) }
+                    if !state.metricsError.isEmpty {
+                        VStack(spacing:12) {
+                            Label(state.metricsError,systemImage:"arrow.clockwise").font(.subheadline).foregroundStyle(.secondary)
+                            Button("Повторить") { Task { await state.monitor() } }
+                        }.frame(maxWidth:.infinity).padding(.vertical,20)
+                    }
                 }.padding(16).frame(maxWidth:700).frame(maxWidth:.infinity)
             }.background(NovaPalette.canvas).navigationTitle("Компьютер")
                 .refreshable { await state.monitor() }
