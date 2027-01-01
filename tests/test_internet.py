@@ -19,15 +19,15 @@ class InternetTests(unittest.TestCase):
         self.assertEqual(request.call_args_list[1].args[1]["timezone"],"auto")
 
     def test_search(self):
-        html='<a class="result__a" href="https://example.org/news">Test title</a><a class="result__snippet">Test <b>snippet</b></a>'
+        html='<a class="result__a" href="https://example.org/news">Public topic title</a><a class="result__snippet">Test <b>snippet</b></a>'
         with patch("host.internet._fetch",return_value=html):
             result=internet.call("web_search",{"query":"public topic"},threading.Event())
-        self.assertEqual(result["results"][0],{"url":"https://example.org/news","title":"Test title","snippet":"Test snippet","engine":"DuckDuckGo"})
+        self.assertEqual(result["results"][0],{"url":"https://example.org/news","title":"Public topic title","snippet":"Test snippet","engine":"DuckDuckGo"})
         with patch("host.internet._fetch",return_value="<html>blocked</html>"):
             with self.assertRaises(RuntimeError): internet.search("topic")
 
     def test_news_fallback_dated(self):
-        rss='<rss><channel><item><title>Новость</title><link>https://news.google.com/rss/articles/example</link><description>Summary</description><source>Example news</source><pubDate>Thu, 31 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>'
+        rss='<rss><channel><item><title>Новости науки</title><link>https://news.google.com/rss/articles/example</link><description>Summary</description><source>Example news</source><pubDate>Thu, 31 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>'
         def fetch(base,params,*args,**kwargs):
             if "news.google.com" in base:
                 self.assertIn("when:1d",params["q"])
@@ -103,29 +103,70 @@ class InternetTests(unittest.TestCase):
         self.assertIn("wttr.in",weather_card(result)["source"])
 
     def test_search_fallback(self):
-        rss='<rss><channel><item><title>News</title><link>https://example.org/</link><description>Summary</description></item></channel></rss>'
+        rss='<rss><channel><item><title>Public topic news</title><link>https://example.org/</link><description>Summary</description></item></channel></rss>'
         def fetch(base,*args,**kwargs):
             if "duckduckgo" in base: raise RuntimeError("HTTP 429")
             return rss
         with patch("host.internet._fetch",side_effect=fetch):
             result=internet.search("public topic")
         self.assertEqual(result["source"],"Bing")
-        self.assertEqual(result["results"][0]["title"],"News")
+        self.assertEqual(result["results"][0]["title"],"Public topic news")
 
     def test_search_combines_sources_and_dedupes(self):
-        item={"url":"https://example.org/a","title":"A","snippet":"one"}
-        other={"url":"https://example.org/b","title":"B","snippet":"two"}
+        item={"url":"https://example.org/a","title":"Public topic A","snippet":"one"}
+        other={"url":"https://example.org/b","title":"Public topic B","snippet":"two"}
         with patch("host.internet._duckduckgo",return_value=[item]), patch("host.internet._bing",return_value=[item,other]):
             result=internet.search("public topic")
         self.assertEqual(result["sources"],["DuckDuckGo","Bing"])
         self.assertEqual(len(result["results"]),2)
         self.assertEqual(result["results"][1]["engine"],"Bing")
 
+    def test_price_comparison_rejects_unrelated_results_and_covers_each_model(self):
+        def news(query):
+            model="GS4" if "GS4" in query else "GS8"
+            return [{"url":"https://example.org/"+model,"title":"GAC "+model+" цена в России","snippet":"Стоимость автомобиля","published_at":"2026-12-30T12:00:00+00:00"}]
+        irrelevant={"url":"https://example.org/youtube","title":"YouTube - Wikipedia","snippet":"Video platform"}
+        with patch.dict("os.environ",{},clear=True),patch("host.internet._duckduckgo",return_value=[irrelevant]),patch("host.internet._bing",return_value=[]),patch("host.internet._google_news",side_effect=news) as fallback,patch("host.internet._tavily",return_value=[]):
+            value=internet.search("GAC GS4/GS8 цена в России")
+        self.assertEqual(value["sources"],["Google News"])
+        self.assertEqual([x["url"] for x in value["results"]],["https://example.org/GS4","https://example.org/GS8"])
+        self.assertTrue(all(x["has_relevant_results"] for x in value["coverage"]))
+        self.assertEqual(fallback.call_count,2)
+        self.assertEqual(internet.price_request("Сколько стоит автомобиль gac gs4/gs8"),(True,"автомобиль gac gs4/gs8 цена"))
+        self.assertEqual(internet.price_request("Сколько стоит мой GAC GS4"),(False,None))
+
+    def test_general_search_falls_back_to_tavily(self):
+        item={"title":"Python pathlib documentation","url":"https://docs.python.org/3/library/pathlib.html","snippet":"Python pathlib module"}
+        with patch.dict("os.environ",{},clear=True),patch("host.internet._duckduckgo",return_value=[]),patch("host.internet._bing",return_value=[]),patch("host.internet._tavily",return_value=[item]) as backup:
+            result=internet.search("Python pathlib documentation")
+        self.assertEqual(result["sources"],["Tavily"])
+        backup.assert_called_once_with("Python pathlib documentation")
+
+    def test_tavily_keyless_request(self):
+        fixture={"results":[{"title":"Python pathlib","url":"https://docs.python.org/3/library/pathlib.html","content":"Python module"}]}
+        with patch.dict("os.environ",{},clear=True),patch("host.internet._tavily_blocked_until",0),patch("host.internet._fetch",return_value=json.dumps(fixture)) as fetch:
+            rows=internet._tavily("Python pathlib")
+        self.assertEqual(rows[0]["snippet"],"Python module")
+        self.assertEqual(fetch.call_args.kwargs["headers"]["X-Tavily-Access-Mode"],"keyless")
+        self.assertFalse(fetch.call_args.kwargs["payload"]["include_answer"])
+
+    def test_searxng_requires_controlled_url(self):
+        with patch.dict("os.environ",{"NOVA_SEARXNG_URL":"http://example.org"},clear=True),patch("host.internet._fetch") as fetch:
+            with self.assertRaises(ValueError): internet._searxng("Python pathlib")
+        fetch.assert_not_called()
+
+    def test_price_rejects_wrong_model_and_non_price_pages(self):
+        q="GAC GS4 цена в России"
+        self.assertIsNone(internet._relevance(q,{"title":"GAC GS8 цена в России","snippet":""}))
+        self.assertIsNone(internet._relevance(q,{"title":"GAC GS4 обзор дизайна","snippet":""}))
+        self.assertIsNone(internet._relevance(q,{"title":"GAC GS4 в Китае: цена от 1 млн рублей","snippet":""}))
+        self.assertIsNotNone(internet._relevance(q,{"title":"GAC GS4: цена и комплектации","snippet":""}))
+
     def test_search_runs_engines_concurrently(self):
         barrier=threading.Barrier(2)
         def provider(query):
             barrier.wait(timeout=2)
-            return [{"url":"https://example.org/a","title":"A"}]
+            return [{"url":"https://example.org/a","title":"Public topic A"}]
         with patch.dict("os.environ",{},clear=True), patch("host.internet._duckduckgo",side_effect=provider), patch("host.internet._bing",side_effect=provider):
             self.assertEqual(internet.search("public topic")["sources"],["DuckDuckGo"]) # Duplicate URLs cite the first actual result.
 
