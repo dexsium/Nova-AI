@@ -352,6 +352,8 @@ def _valid_results(items):
             out={"url":url,"title":title[:300],"snippet":str(item.get("snippet") or "")[:1200]}
             for k in ("publisher","published_at","indexed_at"):
                 if isinstance(item.get(k),str) and item[k]: out[k]=item[k][:200]
+            if item.get("engine") in ("You.com","Keenable","Tavily","GitHub","Stack Exchange"):
+                out["engine"]=item["engine"]
             result.append(out)
     return result[:8]
 
@@ -459,6 +461,14 @@ def search(query):
     if not public_query(query): raise ValueError("Search contains sensitive or invalid input")
     failures=[]; results=[]; seen=set(); variants=_query_variants(query)
     providers=[("DuckDuckGo",_duckduckgo),("Bing",_bing)]
+    relay_enabled=False
+    try:
+        from relay import search_client
+        if search_client.configured():
+            relay_enabled=True
+            providers.insert(0,("Nova Relay",search_client.search))
+    except (OSError,ValueError,KeyError,ImportError,RuntimeError):
+        pass
     if os.environ.get("NOVA_SEARXNG_URL"): providers.insert(0,("SearXNG",_searxng))
     if os.environ.get("NOVA_TAVILY_KEY"): providers.insert(0,("Tavily",_tavily))
     if os.environ.get("NOVA_BRAVE_KEY"): providers.insert(0,("Brave",_brave))
@@ -476,7 +486,9 @@ def search(query):
                     for item in _valid_results(future.result()):
                         if not _language_relevant(q,item): continue
                         score=_relevance(q,item)
-                        if score is not None: found.append((score,{**item,"engine":name}))
+                        if score is not None:
+                            engine=item.get("engine",name)
+                            found.append((score,{**item,"engine":engine}))
                     if found: groups[q].extend(found)
                     else: failures.append(name+": no relevant results")
                 except (RuntimeError,ValueError,ET.ParseError,KeyError,TypeError) as exc:
@@ -484,7 +496,7 @@ def search(query):
     run_providers([(q,name,provider) for q in variants for name,provider in providers])
     # Keyless semantic search is a general-purpose fallback, not restricted to prices or news.
     # Also try it when only news headlines were found for a commercial query.
-    if not os.environ.get("NOVA_TAVILY_KEY"):
+    if not relay_enabled and not os.environ.get("NOVA_TAVILY_KEY"):
         run_providers([(q,"Tavily",_tavily) for q in variants if not groups[q] or (_PRICE.search(q) and all(item["engine"]=="Google News" for _,item in groups[q]))])
     # Independent reference/news sources can salvage some searches. Wikipedia must not be used for current prices.
     if not is_news(query) and not _PRICE.search(query):

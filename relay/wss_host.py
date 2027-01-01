@@ -31,6 +31,7 @@ def make_invite(store, host_id, url, ttl=900):
 class HostBridge:
     def __init__(self, store, host_id, address, port, cert=None):
         self.store, self.host_id = store,host_id
+        self.last_seen={}; self.activity_lock=threading.Lock()
         self.address="127.0.0.1" if address=="0.0.0.0" else address
         self.port=int(port); self.cert=cert; self.context=None; self.pin=None
         if cert:
@@ -91,7 +92,10 @@ class HostBridge:
                     if not row: raise PermissionError("Invitation expired or already used")
                     db.execute("INSERT INTO devices(id,name,hash,created) VALUES(?,?,?,?)",(did,name[:80],digest(token),time.time()))
                 result=self.result(200,dict(device_id=did,token=token,host_id=self.host_id))
-            else: result=self.forward(req)
+            else:
+                result=self.forward(req)
+                if 200<=result["status"]<300:
+                    with self.activity_lock: self.last_seen[credential]=time.time()
         except PermissionError: result=self.result(403,{"error":"Permission denied or invitation expired"})
         except (ValueError,TypeError,KeyError): result=self.result(400,{"error":"Invalid or expired request"})
         except Exception: return None
@@ -103,7 +107,20 @@ class WSSHost:
     def __init__(self,settings,bridge,output=print):
         self.settings,self.bridge,self.output=settings,bridge,output
         self.stop_event=threading.Event(); self.ws=None; self.thread=threading.Thread(target=self.worker,daemon=True)
-    def start(self): self.thread.start()
+    def start(self):
+        self.thread.start()
+        threading.Thread(target=self.report_devices,daemon=True).start()
+    def report_devices(self):
+        from relay.search_client import post
+        while not self.stop_event.is_set():
+            if self.ws is not None:
+                try:
+                    rows=self.bridge.store.query("SELECT id,name,revoked FROM devices")
+                    with self.bridge.activity_lock: activity=dict(self.bridge.last_seen)
+                    devices=[{"id":r["id"],"name":r["name"],"revoked":bool(r["revoked"]),"last_seen":activity.get(r["id"],0)} for r in rows]
+                    post(self.settings,self.bridge.host_id,"heartbeat",{"devices":devices},timeout=8)
+                except Exception: pass
+            self.stop_event.wait(30)
     def stop(self):
         self.stop_event.set()
         if self.ws:
