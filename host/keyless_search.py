@@ -39,6 +39,12 @@ def request(url, params=None, payload=None, headers=None, rpc_id=None):
     except (OSError,ValueError) as e: raise RuntimeError(type(e).__name__) from None
 
 def mcp_search(url, tool, query):
+    return mcp_call(url,tool,query,False)
+
+def mcp_extract(url,tool,page):
+    return mcp_call(url,tool,page,True)
+
+def mcp_call(url, tool, query, extract):
     h={}
     def call(method, params, i=None):
         msg={"jsonrpc":"2.0","method":method,"params":params}
@@ -55,6 +61,15 @@ def mcp_search(url, tool, query):
     entry=next((x for x in tools if x.get("name")==tool),None)
     if not entry: raise RuntimeError("Search tool unavailable")
     schema=entry.get("inputSchema",{}); props=schema.get("properties",{})
+    if extract:
+        key=next((x for x in ("urls","url","page_urls","page_url") if x in props),None)
+        if not key: raise RuntimeError("Unsupported extraction schema")
+        args={key:[query] if props[key].get("type")=="array" or key.endswith("urls") else query}
+        if "objective" in props: args["objective"]="Extract factual page text, prices, specifications and publication date."
+        if any(k not in args for k in schema.get("required",[])): raise RuntimeError("Unsupported required extraction parameter")
+        result=call("tools/call",{"name":tool,"arguments":args},3)
+        if result.get("isError"): raise RuntimeError("Extraction failed")
+        return result
     key=next((x for x in ("query","q","search_query","searchQuery") if x in props),None)
     if not key:
         key=next((x for x in ("queries","search_queries") if x in props),None)
@@ -87,6 +102,8 @@ def parse_mcp(value):
                 row={"url":url,"title":title,"snippet":_plain(str(excerpt))}
                 published=x.get("published_at") or x.get("page_age") or x.get("published")
                 if isinstance(published,str): row["published_at"]=published
+                thumb=x.get("thumbnail_url") or x.get("thumbnail") or x.get("image_url")
+                if isinstance(thumb,str): row["image_url"]=thumb
                 rows.append(row)
             else:
                 for v in x.values(): visit(v,depth+1)

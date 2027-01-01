@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 from host.internet import public_query, _relevance, _language_relevant
 from host.keyless_search import PROVIDERS, FUNCTIONS, TECH
+from relay import research as visual_research
 
 class State:
     def __init__(self, path, hosts):
@@ -15,6 +16,7 @@ class State:
             self.enabled.update({k:v for k,v in saved.items() if k in PROVIDERS and isinstance(v,bool)})
         self.devices={}; self.stats={k:{"calls":0,"ok":0,"last":"Not tested","until":0} for k in PROVIDERS}
         self.slots=threading.BoundedSemaphore(8)
+        self.research_slots=threading.BoundedSemaphore(4)
     def configure(self, enabled):
         with self.lock:
             self.enabled={k:k in enabled for k in PROVIDERS}
@@ -72,19 +74,90 @@ class State:
         with self.lock: self.devices[host]={"seen":time.time(),"devices":entries}
     def dashboard(self):
         esc=lambda s:html.escape(str(s),quote=True)
+        def badge(message, tone):
+            return f'<span class="status {tone}"><span class="dot" aria-hidden="true"></span>{esc(message)}</span>'
+        def provider_status(stat, enabled):
+            if not enabled: return ("Отключён","neutral")
+            status=stat["last"]
+            if status=="OK": return ("Работает","good")
+            if status=="Not tested": return ("Не проверен","neutral")
+            if status=="No relevant results": return ("Нет подходящих результатов","warn")
+            if status=="HTTP 429": return ("Лимит запросов · 429","warn")
+            return ("Ошибка: "+status,"bad")
+        def timestamp(value):
+            return time.strftime("%d.%m.%Y, %H:%M UTC",time.gmtime(value)) if value else "Пока нет запросов"
         with self.lock:
-            rows="".join(f'<tr><td>{esc(k)}</td><td><input type="checkbox" name="provider" value="{esc(k)}" {"checked" if self.enabled[k] else ""}></td><td>{esc(self.stats[k]["last"])}</td><td>{self.stats[k]["ok"]} / {self.stats[k]["calls"]}</td></tr>' for k in PROVIDERS)
-            hosts=""; devices=""
+            now=time.time()
+            cards=[]; hosts=[]; devices=[]
+            online_count=0; paired_count=0; active_count=0
+            enabled_count=sum(self.enabled.values())
+            types={"You.com":"Веб-поиск · MCP","Keenable":"Веб-поиск · MCP","Tavily":"Резервный веб-поиск","GitHub":"Технический поиск · API","Stack Exchange":"Технический поиск · API"}
+            for k in PROVIDERS:
+                stat=self.stats[k]; enabled=self.enabled[k]
+                message,tone=provider_status(stat,enabled)
+                cards.append(f"""<article class="provider">
+                    <div class="provider-top"><div class="provider-label"><h3>{esc(k)}</h3><p>{esc(types.get(k,''))}</p></div>
+                    <label class="switch"><input type="checkbox" name="provider" value="{esc(k)}" aria-label="Включить {esc(k)}" {"checked" if enabled else ""}><span class="track" aria-hidden="true"></span></label></div>
+                    <div class="provider-meta">{badge(message,tone)}<span class="counter">{stat["ok"]} / {stat["calls"]} <span>успешных</span></span></div>
+                </article>""")
             for hid in self.hosts:
-                info=self.devices.get(hid,{}); fresh=time.time()-info.get("seen",0)<90
-                hosts+=f'<tr><td>{esc(hid)}</td><td>{"Online" if fresh else "No recent heartbeat"}</td></tr>'
+                info=self.devices.get(hid,{}); fresh=now-info.get("seen",0)<90
+                online_count+=int(fresh)
+                hosts.append(f"""<article class="device"><div class="device-head"><div class="device-name"><span class="device-icon" aria-hidden="true">PC</span><h3>Nova Host</h3></div>{badge("В сети" if fresh else "Нет связи","good" if fresh else "neutral")}</div>
+                    <dl><div><dt>Host ID</dt><dd class="identifier">{esc(hid)}</dd></div><div><dt>Последняя связь</dt><dd>{esc(timestamp(info.get("seen",0)))}</dd></div></dl></article>""")
                 for d in info.get("devices",[]):
-                    active=fresh and time.time()-d["last_seen"]<120
-                    status="Revoked" if d["revoked"] else "Recently active" if active else "Paired"
-                    last=time.strftime("%Y-%m-%d %H:%M UTC",time.gmtime(d["last_seen"])) if d["last_seen"] else "—"
-                    devices+=f'<tr><td>{esc(d["name"])}</td><td>{esc(d["id"])}</td><td>{status}</td><td>{last}</td></tr>'
-        return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nova AI · Admin</title><link rel="stylesheet" href="/admin/style.css"></head><body><main><header><span>NOVA AI</span><h1>Панель управления</h1><p>Поиск и подключённые устройства</p></header><section><h2>Источники поиска</h2><form method="post" action="/admin/settings"><table><thead><tr><th>Сервис</th><th>Включён</th><th>Последний статус</th><th>Успех / запросы</th></tr></thead><tbody>{rows}</tbody></table><button>Сохранить настройки</button></form><p>GitHub и Stack Exchange — технические запросы. Tavily — резервный источник. Счётчики с момента запуска сервиса.</p></section><section><h2>Компьютеры</h2><table><tr><th>Host ID</th><th>Связь</th></tr>{hosts}</table></section><section><h2>Устройства пользователей</h2><table><tr><th>Имя</th><th>ID</th><th>Статус</th><th>Последняя активность</th></tr>{devices or '<tr><td colspan="4">Ожидаем данные от обновлённого Nova Host.</td></tr>'}</table><p>Активность — запрос за последние 2 минуты, не постоянное присутствие. Переписка и ключи не отображаются.</p><a href="/admin">Обновить</a></section></main></body></html>"""
-CSS="""*{box-sizing:border-box}body{margin:0;background:#111217;color:#eee;font:15px system-ui,sans-serif}main{max-width:1050px;margin:auto;padding:32px 18px}header{margin-bottom:28px}header span{color:#b7b2fc;font-weight:700;letter-spacing:2px}h1{font-size:30px;margin:12px 0 0}h2{font-size:20px;margin-top:0}section{background:#1b1d26;border:1px solid #343646;padding:20px;border-radius:16px;margin:16px 0;overflow:auto}table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:12px 10px;border-bottom:1px solid #343646;overflow-wrap:anywhere}th,p{color:#a6a7b5}button{background:#b7b2fc;color:#171625;border:0;border-radius:10px;font-weight:700;padding:12px 20px;margin-top:16px;cursor:pointer}input{accent-color:#b7b2fc;width:20px;height:20px}a{color:#b7b2fc}"""
+                    active=not d["revoked"] and fresh and now-d["last_seen"]<120
+                    paired_count+=int(not d["revoked"]); active_count+=int(active)
+                    status,tone=("Отозван","bad") if d["revoked"] else ("Активен","good") if active else ("Сопряжён","neutral")
+                    devices.append(f"""<article class="device"><div class="device-head"><div class="device-name"><span class="device-icon phone-icon" aria-hidden="true"></span><h3>{esc(d["name"])}</h3></div>{badge(status,tone)}</div>
+                        <dl><div><dt>ID устройства</dt><dd class="identifier">{esc(d["id"])}</dd></div><div><dt>Последняя активность</dt><dd>{esc(timestamp(d["last_seen"]))}</dd></div></dl></article>""")
+        return f"""<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>Nova AI — Админка</title><link rel="stylesheet" href="/admin/style.css?v=2"></head>
+<body><main>
+<header class="topbar"><div class="brand"><span class="brand-mark" aria-hidden="true">✦</span><span>Nova AI <small>Администрирование</small></span></div><a href="/admin" class="refresh"><span aria-hidden="true">↻</span> Обновить</a></header>
+<div class="intro"><h1>Панель управления</h1><p>Поисковые сервисы и подключения</p></div>
+<div class="summary"><div class="metric"><span>Host в сети</span><strong>{online_count}<small> / {len(self.hosts)}</small></strong></div><div class="metric"><span>Устройства</span><strong>{paired_count}</strong></div><div class="metric"><span>Активны</span><strong>{active_count}</strong></div><div class="metric"><span>Источники</span><strong>{enabled_count}<small> / {len(PROVIDERS)}</small></strong></div></div>
+<div class="dashboard">
+<section class="panel search-panel"><div class="section-head"><h2>Источники поиска</h2><p>Выберите сервисы, которые Nova AI сможет использовать.</p></div><form method="post" action="/admin/settings"><div class="provider-list">{''.join(cards)}</div><button class="save" type="submit">Сохранить настройки</button></form><p class="note">GitHub и Stack Exchange используются для технических запросов, Tavily — резервный источник. Счётчики с момента запуска сервиса.</p></section>
+<div class="connections"><section class="panel"><div class="section-head"><h2>Компьютеры <span class="section-count">{len(hosts)}</span></h2></div><div class="device-list">{''.join(hosts) or '<p class="empty">Нет зарегистрированных Host.</p>'}</div></section>
+<section class="panel"><div class="section-head"><h2>Устройства пользователей <span class="section-count">{len(devices)}</span></h2></div><div class="device-list">{''.join(devices) or '<p class="empty">Ожидаем данные от Nova Host.</p>'}</div><p class="note">Активен — успешный запрос за последние 2 минуты. Сопряжённые устройства не обязательно сейчас в сети.</p></section></div>
+</div><footer>Nova AI · Защищённое управление</footer>
+</main></body></html>"""
+CSS="""*{box-sizing:border-box}html{color-scheme:dark;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+:root{--bg:#101114;--panel:#191a20;--card:#20212a;--border:#30313d;--text:#f2f2f7;--muted:#a6a7b6;--accent:#c0baff;--good:#82dca9;--warn:#f3c882;--bad:#f5a0ac}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
+main{max-width:1180px;margin:auto;padding:24px clamp(12px,3vw,32px) 40px}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:20px;border-bottom:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:10px;min-width:0;font-weight:700;font-size:17px}
+.brand small{display:block;font-weight:400;font-size:12px;color:var(--muted)}
+.brand-mark{display:grid;place-items:center;flex:none;width:40px;height:40px;background:#2c2b44;color:var(--accent);font-size:28px;border-radius:12px}
+.refresh{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;text-decoration:none;color:var(--text);background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:8px 13px;font-size:14px;white-space:nowrap}
+.refresh span{font-size:20px;color:var(--accent);line-height:1}
+.intro{margin:27px 0 20px}h1{font-size:clamp(25px,4vw,34px);letter-spacing:-.6px;line-height:1.2;margin:0 0 5px}.intro p{margin:0;color:var(--muted);font-size:14px}
+.summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:22px}
+.metric{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:15px 17px;display:flex;flex-direction:column;gap:7px}
+.metric>span{color:var(--muted);font-size:13px}.metric strong{font-size:28px;font-weight:720;line-height:1.1;font-variant-numeric:tabular-nums}.metric strong small{font-size:14px;font-weight:500;color:var(--muted)}
+.dashboard{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,1fr);gap:18px;align-items:start}.connections{display:grid;gap:18px;min-width:0}
+.panel{min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:18px;padding:19px}
+.section-head{margin-bottom:15px}.section-head h2{display:flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:20px;line-height:1.25;margin:0;font-weight:680;letter-spacing:-.2px}.section-head p{color:var(--muted);font-size:13px;margin:6px 0 0}
+.section-count{font-size:13px;color:var(--muted);background:#292a35;border-radius:8px;padding:3px 8px;font-weight:600;white-space:nowrap}
+.provider-list,.device-list{display:grid;gap:9px;min-width:0}
+.provider,.device{min-width:0;background:var(--card);border:1px solid var(--border);border-radius:13px;padding:14px}
+.provider-top,.device-head{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}
+.provider-label{min-width:0}.provider h3,.device h3{font-size:16px;line-height:1.35;margin:0;font-weight:650;overflow-wrap:break-word}.provider-label p{margin:3px 0 0;color:var(--muted);font-size:12px}
+.provider-meta{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:7px;margin-top:13px}
+.status{display:inline-flex;align-items:center;gap:6px;max-width:100%;font-size:12px;font-weight:600;line-height:1.35;padding:5px 9px;border-radius:8px;background:#33343e;color:#c4c6d1;overflow-wrap:break-word}
+.status.good{color:var(--good);background:#233b32}.status.warn{color:var(--warn);background:#433729}.status.bad{color:var(--bad);background:#452c36}.dot{width:7px;height:7px;border-radius:50%;flex:none;background:currentColor}
+.counter{font-size:12px;white-space:nowrap;color:var(--text);font-variant-numeric:tabular-nums}.counter span{color:var(--muted)}
+.switch{display:block;position:relative;width:48px;height:44px;flex:none;cursor:pointer}.switch input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;z-index:1}.track{position:absolute;left:0;top:8px;width:48px;height:28px;border-radius:20px;background:#454651;border:1px solid #555663;transition:background .12s}.track:before{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#d4d5de;box-shadow:0 1px 3px #0003;transition:transform .12s}.switch input:checked+.track{background:#a79cf2;border-color:#a79cf2}.switch input:checked+.track:before{transform:translateX(20px);background:#fff}.switch input:focus-visible+.track{outline:2px solid var(--accent);outline-offset:3px}
+.save{display:block;width:100%;border:0;background:var(--accent);color:#171524;font:inherit;font-size:15px;font-weight:700;padding:13px 15px;border-radius:12px;min-height:48px;cursor:pointer;margin-top:15px}.save:hover{background:#d1ccff}.refresh:focus-visible,.save:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+.device-name{display:flex;align-items:center;gap:9px;min-width:0}.device-head{flex-wrap:wrap}.device-icon{display:grid;place-items:center;flex:none;background:#303044;color:var(--accent);font-size:11px;font-weight:800;width:32px;height:32px;border-radius:9px}.phone-icon:before{content:"";display:block;width:11px;height:19px;border:2px solid currentColor;border-radius:4px}
+dl{display:grid;gap:10px;margin:13px 0 0;padding-top:11px;border-top:1px solid var(--border)}dl div{min-width:0}dt{font-size:12px;color:var(--muted);margin-bottom:3px}dd{margin:0;font-size:13px;line-height:1.45;overflow-wrap:break-word}.identifier{font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere;color:#dbdbe6;user-select:all;-webkit-user-select:all}
+.note,.empty{color:var(--muted);font-size:12px;margin:13px 0 0;line-height:1.5}.empty{margin:0;padding:10px 0}.note{padding-top:9px}footer{font-size:12px;color:var(--muted);text-align:center;margin-top:26px}
+@media(max-width:760px){main{padding:18px 12px 32px}.dashboard{grid-template-columns:minmax(0,1fr);gap:14px}.connections{gap:14px}.summary{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-bottom:15px}.metric{padding:13px 14px}.topbar{padding-bottom:15px}.intro{margin:22px 0 17px}.panel{padding:15px;border-radius:16px}.provider,.device{padding:12px}.section-head h2{font-size:19px}}
+@media(max-width:360px){main{padding-left:9px;padding-right:9px}.panel{padding:11px}.brand small{font-size:11px}.refresh{padding:8px 9px;font-size:13px}.metric strong{font-size:25px}.device-head .status{font-size:11px}.provider-meta{justify-content:flex-start}.provider-meta .counter{margin-left:auto}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+"""
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
@@ -98,7 +171,14 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(n)
     def do_GET(self):
         if self.path in ("/admin","/admin/"): self.send_body(200,self.server.state.dashboard(),"text/html; charset=utf-8")
-        elif self.path=="/admin/style.css": self.send_body(200,CSS,"text/css; charset=utf-8")
+        elif self.path.split("?",1)[0]=="/admin/style.css": self.send_body(200,CSS,"text/css; charset=utf-8")
+        elif re.fullmatch(r"/api/nova/media/[a-f0-9]{64}\.(jpg|png|webp)",self.path):
+            file=self.server.state.path.parent/"media"/self.path.rsplit("/",1)[1]
+            try:
+                if file.stat().st_size>visual_research.MAX_IMAGE: raise ValueError()
+                data=file.read_bytes(); mime,_=visual_research.image_type(data)
+                self.send_body(200,data,mime)
+            except (OSError,ValueError): self.send_body(404,{"error":"Image expired or unavailable"})
         else: self.send_body(404,{"error":"Not found"})
     def do_POST(self):
         state=self.server.state
@@ -108,13 +188,18 @@ class Handler(BaseHTTPRequestHandler):
                 if self.headers.get("Content-Type","").split(";")[0]!="application/x-www-form-urlencoded": raise ValueError()
                 state.configure(parse_qs(self.read_body(4096).decode()).get("provider",[]))
                 self.send_response(303); self.send_header("Location","/admin"); self.send_header("Content-Length","0"); self.end_headers(); return
-            if self.path not in ("/api/nova/search","/api/nova/heartbeat"): self.send_body(404,{"error":"Not found"}); return
+            if self.path not in ("/api/nova/search","/api/nova/heartbeat","/api/nova/research"): self.send_body(404,{"error":"Not found"}); return
             host=self.headers.get("X-Nova-Host","")
             if not state.authorized(host,self.headers.get("Authorization","")): self.send_body(401,{"error":"Unauthorized"}); return
             value=json.loads(self.read_body(65536))
             if not isinstance(value,dict): raise ValueError()
             if self.path.endswith("/search"):
                 self.send_body(200,{"results":state.search(value.get("query"))})
+            elif self.path.endswith("/research"):
+                if not state.research_slots.acquire(False): raise RuntimeError("Research busy")
+                try: result=visual_research.research(value.get("query"),value.get("urls",[]),state.path.parent/"media",self.server.domain,value.get("images",True) is True,value.get("candidates",[]))
+                finally: state.research_slots.release()
+                self.send_body(200,result)
             else:
                 state.heartbeat(host,value); self.send_body(200,{"ok":True})
         except (ValueError,TypeError,KeyError): self.send_body(400,{"error":"Invalid request"})

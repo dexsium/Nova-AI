@@ -814,7 +814,7 @@ struct MessageView: View {
     }
 }
 
-private struct NovaPhotoViewer: View {
+struct NovaPhotoViewer: View {
     let photo: MessageImage
     @Environment(\.dismiss) private var dismiss
     @State private var saving=false

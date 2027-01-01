@@ -46,3 +46,35 @@ def weather_card(result):
 
 def append_cards(text,cards):
     return "\n\n".join(["~~~nova-visual\n"+json.dumps(card,ensure_ascii=False,allow_nan=False)+"\n~~~" for card in cards]+([text] if text else []))
+
+
+def with_media(text,media):
+    """Only attach image URLs returned by trusted search, not model inventions."""
+    import re
+    known={x["imageUrl"]:x for x in media if isinstance(x,dict) and isinstance(x.get("imageUrl"),str)}
+    used=set()
+    def normalize(match):
+        try: block=json.loads(match[1])
+        except (ValueError,TypeError): return match[0]
+        if not isinstance(block,dict): return match[0]
+        if block.get("type") not in ("products","cards","gallery"): return match[0]
+        if not isinstance(block.get("items"),list): return ""
+        for item in block["items"]:
+            if not isinstance(item,dict): continue
+            url=item.get("imageUrl")
+            if isinstance(url,str) and url in known:
+                used.add(url); item["url"]=known[url].get("url")
+                if not item.get("subtitle"): item["subtitle"]=known[url].get("subtitle")
+            else: item.pop("imageUrl",None)
+        if block.get("type")=="gallery" and not any(isinstance(i,dict) and i.get("imageUrl") for i in block.get("items") or []): return ""
+        return "~~~nova-visual\n"+json.dumps(block,ensure_ascii=False)+"\n~~~"
+    text=re.sub(r"~~~nova-visual\s*\n(.*?)\n~~~",normalize,text,flags=re.S)
+    remaining=[x for u,x in known.items() if u not in used]
+    if not remaining: return text
+    card={"type":"gallery","items":remaining[:6]}
+    visual="~~~nova-visual\n"+json.dumps(card,ensure_ascii=False)+"\n~~~"
+    # Place photos immediately after an introductory paragraph, not above the answer.
+    if "\n\n" in text and not text.startswith("~~~"):
+        a,b=text.split("\n\n",1)
+        return a+"\n\n"+visual+"\n\n"+b
+    return (text+"\n\n"+visual).strip()

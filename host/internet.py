@@ -24,6 +24,11 @@ SCHEMAS = [
     {"type":"function","function":{"name":"get_weather","description":"Get current conditions and available forecast from multiple configured weather sources, with automatic fallback. Always call for weather questions.","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City name, e.g. Омск or Omsk"}},"required":["city"],"additionalProperties":False}}},
     {"type":"function","function":{"name":"web_search","description":"Search multiple public web indexes for up-to-date facts. Returns result titles, URLs and snippets, not full web pages. Send only a short public search query, never passwords, private files or conversation history.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":False}}}
 ]
+SCHEMAS.extend([
+    {"type":"function","function":{"name":"image_search","description":"Find real public photographs of a named object, place, vehicle or product. Returns verified image previews and source links. Use a short public query only.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":False}}},
+    {"type":"function","function":{"name":"web_extract","description":"Read public web pages already returned by web_search. Use this for current prices, specifications, quotes and verification; send only URLs from the current search.","parameters":{"type":"object","properties":{"query":{"type":"string"},"urls":{"type":"array","items":{"type":"string"},"maxItems":4}},"required":["query","urls"],"additionalProperties":False}}}
+])
+SCHEMAS.append({"type":"function","function":{"name":"locate_places","description":"Find coordinates of a named public geographic place for an interactive map; send only public place names, not private addresses.","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":False}}})
 NAMES = {s["function"]["name"] for s in SCHEMAS}
 
 def _fetch(base, params, accept, *, headers=None, payload=None):
@@ -352,6 +357,8 @@ def _valid_results(items):
             out={"url":url,"title":title[:300],"snippet":str(item.get("snippet") or "")[:1200]}
             for k in ("publisher","published_at","indexed_at"):
                 if isinstance(item.get(k),str) and item[k]: out[k]=item[k][:200]
+            thumb=item.get("image_url")
+            if isinstance(thumb,str) and thumb.startswith("https://") and len(thumb)<1800: out["image_url"]=thumb
             if item.get("engine") in ("You.com","Keenable","Tavily","GitHub","Stack Exchange"):
                 out["engine"]=item["engine"]
             result.append(out)
@@ -577,8 +584,29 @@ def explicit_search(prompt):
     if re.search(r"(?i)\b(?:мо[йяёиех]|моего|моей|моему|моём|наш\w*|личн\w*|внутренн\w*|файл\w*|документ\w*|проект\w*)\b",query): return True,None
     return True,public_query(query)
 
+@lru_cache(maxsize=128)
+def locate_places(query):
+    data=_json("https://geocoding-api.open-meteo.com/v1/search",{"name":query,"count":5,"language":"ru","format":"json"})
+    items=[]
+    for item in data.get("results",[])[:5]:
+        lat,lon=_number(item.get("latitude")),_number(item.get("longitude"))
+        if lat is not None and lon is not None and -90<=lat<=90 and -180<=lon<=180:
+            items.append({"title":str(item.get("name",query)),"subtitle":", ".join(str(item[k]) for k in ("admin1","country") if item.get(k)),"latitude":lat,"longitude":lon})
+    return {"items":items,"source":"Open-Meteo geocoding","note":"Public named locations only; select the correct region."}
+
 def call(name,args,cancel):
     if cancel.is_set(): raise InterruptedError()
+    if name=="locate_places":
+        if not isinstance(args,dict) or set(args)!={"query"} or not public_query(args["query"]): raise ValueError("Invalid public place")
+        return locate_places(args["query"])
+    if name in ("image_search","web_extract"):
+        if not isinstance(args,dict) or set(args)!=({"query"} if name=="image_search" else {"query","urls"}) or not public_query(args.get("query")): raise ValueError("Invalid research arguments")
+        from relay import search_client
+        if name=="web_extract":
+            if not isinstance(args["urls"],list) or not 1<=len(args["urls"])<=4 or not all(isinstance(u,str) for u in args["urls"]): raise ValueError("Invalid page URLs")
+            return search_client.research(args["query"],args["urls"],False)
+        found=search(args["query"])
+        return search_client.research(args["query"],[r["url"] for r in found["results"][:3]],True,found["results"][:3])
     key={"get_weather":"city","web_search":"query"}.get(name)
     if not key or not isinstance(args,dict) or set(args)!={key} or not isinstance(args[key],str):
         raise ValueError("Invalid internet tool arguments")

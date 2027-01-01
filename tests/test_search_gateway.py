@@ -34,7 +34,9 @@ class GatewayTests(unittest.TestCase):
             self.assertIn("&lt;script&gt;",page)
             self.assertNotIn("private-hash",page)
             self.assertNotIn("test-secret",page)
-            self.assertIn("Recently active",page)
+            self.assertIn("Активен",page)
+            self.assertNotIn("<table",page)
+            self.assertIn("ID "+ "устройства",page)
     def test_gateway_credentials_not_in_url(self):
         with patch("urllib.request.build_opener") as opener:
             context=opener.return_value.open.return_value.__enter__.return_value

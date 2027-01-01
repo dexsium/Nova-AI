@@ -1,6 +1,7 @@
 import SwiftUI
 import Charts
 import WebKit
+import MapKit
 
 // Only known native components are rendered. No HTML, JavaScript or remote images.
 enum NovaBlock: Equatable {
@@ -315,33 +316,64 @@ private struct NovaCodePanel: View {
 }
 private struct NovaTablePanel: View {
     let rows: [[String]]
-    private var widths: [CGFloat] {
-        guard let first = rows.first else { return [] }
-        return first.indices.map { index in
-            let length = rows.prefix(100).map { $0.indices.contains(index) ? $0[index].count : 0 }.max() ?? 0
-            return CGFloat(min(230,max(82,length*7+18)))
-        }
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    private var compactRows: Bool {
+        (rows.first?.count ?? 0) > 3 && horizontalSizeClass != .regular
     }
     var body: some View {
-        ScrollView(.horizontal) {
-            VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
+            if compactRows, let headings = rows.first {
+                ForEach(Array(rows.dropFirst().enumerated()), id: \.offset) { index, row in
+                    VStack(alignment: .leading, spacing: 7) {
+                        ForEach(Array(row.enumerated()), id: \.offset) { col, value in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(headings.indices.contains(col) ? headings[col] : "").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                                novaInline(value).font(.subheadline).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                    if index < rows.count-2 { Divider() }
+                }
+            } else {
                 ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
                     HStack(alignment: .top, spacing: 0) {
-                        ForEach(Array(row.enumerated()), id: \.offset) { col, value in
+                        ForEach(Array(row.enumerated()), id: \.offset) { _, value in
                             novaInline(value).font(rowIndex == 0 ? .subheadline.weight(.semibold) : .subheadline)
-                                .frame(width: widths.indices.contains(col) ? widths[col] : 100, alignment: .leading)
-                                .padding(.vertical, 11).padding(.horizontal, 8).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 10).padding(.horizontal, 8).textSelection(.enabled)
                         }
-                    }.background(rowIndex == 0 ? NovaPalette.accent.opacity(0.10) : (rowIndex.isMultiple(of: 2) ? NovaPalette.line.opacity(0.3) : Color.clear))
+                    }.frame(maxWidth: .infinity)
+                        .background(rowIndex == 0 ? NovaPalette.accent.opacity(0.10) : (rowIndex.isMultiple(of: 2) ? NovaPalette.line.opacity(0.3) : Color.clear))
                     if rowIndex < rows.count-1 { Divider() }
                 }
             }
-        }.background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 14))
+        }.frame(maxWidth: .infinity, alignment: .leading)
+            .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 14))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
             .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(NovaPalette.line).allowsHitTesting(false) }
     }
 }
+enum NovaMediaURL {
+    static func trusted(_ raw: String?) -> URL? {
+        guard let raw, let url = URL(string: raw), url.scheme == "https",
+              url.host?.lowercased() == "relay.bscheker.ru", url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443, url.query == nil, url.fragment == nil,
+              url.path.range(of: #"^/api/nova/media/[a-f0-9]{64}\.(jpg|png|webp)$"#, options: .regularExpression) != nil
+        else { return nil }
+        return url
+    }
+}
 struct NovaVisual: Decodable {
-    struct Item: Decodable { let title: String; let value: String?; let subtitle: String?; let url: String? }
+    struct Item: Decodable {
+        let title: String; let value: String?; let subtitle: String?; let url: String?
+        let imageUrl: String?; let latitude: Double?; let longitude: Double?
+        var coordinate: CLLocationCoordinate2D? {
+            guard let latitude, let longitude, latitude.isFinite, longitude.isFinite,
+                  (-90...90).contains(latitude), (-180...180).contains(longitude) else { return nil }
+            return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        }
+    }
     struct Point: Decodable { let label: String; let value: Double; let series: String? }
     struct Day: Decodable { let day: String; let high: Double?; let low: Double?; let code: Int? }
     let type: String
@@ -361,6 +393,8 @@ struct NovaVisual: Decodable {
         switch type {
         case "weather": return temperature?.isFinite == true && (days?.count ?? 0) <= 14
         case "line","bar","pie": return !(points ?? []).isEmpty && (points?.count ?? 0) <= 100 && (points ?? []).allSatisfy { $0.value.isFinite && (type != "pie" || $0.value >= 0) } && (type != "pie" || (points ?? []).contains { $0.value > 0 })
+        case "gallery": return !(items ?? []).isEmpty && (items?.count ?? 0) <= 8 && (items ?? []).allSatisfy { NovaMediaURL.trusted($0.imageUrl) != nil }
+        case "map": return !(items ?? []).isEmpty && (items?.count ?? 0) <= 12 && (items ?? []).allSatisfy { $0.coordinate != nil }
         case "metrics","cards","products","timeline","callout": return !(items ?? []).isEmpty && (items?.count ?? 0) <= 30
         default: return false
         }
@@ -368,6 +402,7 @@ struct NovaVisual: Decodable {
 }
 private struct NovaVisualPanel: View {
     let visual: NovaVisual
+    @State private var selectedLabel: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let title = visual.title { Text(title).font(.headline) }
@@ -375,6 +410,10 @@ private struct NovaVisualPanel: View {
             switch visual.type {
             case "weather": weather
             case "bar","line","pie": plot
+            case "gallery": photoCards
+            case "products","cards":
+                if (visual.items ?? []).contains(where: { NovaMediaURL.trusted($0.imageUrl) != nil }) { photoCards } else { itemList }
+            case "map": NovaMapPanel(items: visual.items ?? [])
             default: itemList
             }
             if let source = visual.source { Text(source).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled) }
@@ -438,6 +477,21 @@ private struct NovaVisualPanel: View {
             }
         }.frame(width: 44,height: 5)
     }
+    private var photoCards: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 136), spacing: 10)], alignment: .leading, spacing: 14) {
+            ForEach(Array((visual.items ?? []).enumerated()), id: \.offset) { _, item in
+                VStack(alignment: .leading, spacing: 5) {
+                    if let url = NovaMediaURL.trusted(item.imageUrl) { NovaRemotePhoto(title: item.title, url: url) }
+                    Text(item.title).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                    if let value = item.value { Text(value).font(.headline.weight(.semibold)).fixedSize(horizontal: false, vertical: true) }
+                    if let subtitle = item.subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                    if let source = item.url, let address = URL(string: source), ["http","https"].contains(address.scheme ?? ""), address.host != nil, address.user == nil, address.password == nil {
+                        Link(destination: address) { Label("Источник", systemImage: "arrow.up.right").font(.caption.weight(.medium)) }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
+    }
     private var plot: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let unit = visual.unit { Text(unit).font(.caption).foregroundStyle(.secondary) }
@@ -457,10 +511,15 @@ private struct NovaVisualPanel: View {
                     }
                 }
             }.frame(height: 210)
+            if let selectedLabel, let selected = visual.points?.first(where: { $0.label == selectedLabel }) {
+                Text(selected.label + ": " + number(selected.value, unit: visual.unit.map { " " + $0 } ?? "")).font(.subheadline.weight(.semibold))
+            }
             if let points = visual.points {
                 DisclosureGroup("Значения") {
                     ForEach(Array(points.enumerated()), id: \.offset) { _, point in
-                        HStack { Text(point.label + (point.series.map { " · " + $0 } ?? "")); Spacer(); Text(number(point.value, unit: visual.unit.map { " " + $0 } ?? "")).monospacedDigit() }.font(.caption)
+                        Button { selectedLabel = point.label } label: {
+                            HStack { Text(point.label + (point.series.map { " · " + $0 } ?? "")); Spacer(); Text(number(point.value, unit: visual.unit.map { " " + $0 } ?? "")).monospacedDigit() }.font(.caption)
+                        }.buttonStyle(.plain).foregroundStyle(selectedLabel == point.label ? NovaPalette.accent : .primary)
                     }
                 }.font(.caption)
             }
@@ -484,6 +543,75 @@ private struct NovaVisualPanel: View {
                 }
             }
         }.textSelection(.enabled)
+    }
+}
+
+private struct NovaMapPanel: View {
+    let items: [NovaVisual.Item]
+    var body: some View {
+        Map(initialPosition: .automatic) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                if let coordinate = item.coordinate { Marker(item.title, coordinate: coordinate) }
+            }
+        }.frame(height: 240).clipShape(RoundedRectangle(cornerRadius: 12))
+        ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+            if let coordinate = item.coordinate {
+                Button {
+                    let placemark = MKPlacemark(coordinate: coordinate)
+                    let mapItem = MKMapItem(placemark: placemark)
+                    mapItem.name = item.title
+                    mapItem.openInMaps()
+                } label: {
+                    HStack { Image(systemName: "mappin.circle"); VStack(alignment: .leading) {
+                        Text(item.title).font(.subheadline.weight(.medium))
+                        if let subtitle = item.subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
+                    }; Spacer(); Image(systemName: "arrow.up.right") }
+                }.buttonStyle(.plain)
+            }
+        }
+    }
+}
+private struct NovaRemotePhoto: View {
+    let title: String
+    let url: URL
+    @State private var photo: MessageImage?
+    @State private var selected: MessageImage?
+    @State private var failed = false
+    var body: some View {
+        Button {
+            if let photo { selected = photo }
+            else if failed { failed = false; Task { await load() } }
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12).fill(NovaPalette.surface)
+                if let photo, let image = UIImage(data: photo.data) {
+                    GeometryReader { proxy in
+                        Image(uiImage: image).resizable().scaledToFill()
+                            .frame(width: proxy.size.width, height: proxy.size.height).clipped()
+                    }
+                } else if failed {
+                    VStack(spacing: 5) { Image(systemName: "photo"); Text("Повторить").font(.caption) }.foregroundStyle(.secondary)
+                } else { ProgressView() }
+            }.frame(height: 125).frame(maxWidth: .infinity).clipped().clipShape(RoundedRectangle(cornerRadius: 12))
+        }.buttonStyle(.plain).accessibilityLabel("Открыть фотографию " + title)
+            .task(id: url) { photo = nil; failed = false; await load() }
+            .fullScreenCover(item: $selected) { photo in NovaPhotoViewer(photo: photo) }
+    }
+    @MainActor private func load() async {
+        guard photo == nil else { return }
+        do {
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 15
+            config.httpShouldSetCookies = false
+            let session = URLSession(configuration: config)
+            defer { session.finishTasksAndInvalidate() }
+            let (data, response) = try await session.data(from: url)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  response.url == url, let mime = response.mimeType,
+                  ["image/jpeg","image/png","image/webp"].contains(mime),
+                  data.count <= 3_000_000, UIImage(data: data) != nil else { failed = true; return }
+            if !Task.isCancelled { photo = MessageImage(name: title, mime: mime, data: data) }
+        } catch { if !Task.isCancelled { failed = true } }
     }
 }
 
