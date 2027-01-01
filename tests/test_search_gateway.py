@@ -37,6 +37,35 @@ class GatewayTests(unittest.TestCase):
             self.assertIn("Активен",page)
             self.assertNotIn("<table",page)
             self.assertIn("ID "+ "устройства",page)
+    def test_revoke_queue_persisted_and_active_protected(self):
+        import uuid
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"settings.json"; state=State(p,{"host":"secret"})
+            old=str(uuid.uuid4()); active=str(uuid.uuid4())
+            entries=[{"id":old,"name":"old","last_seen":0},{"id":active,"name":"active","last_seen":time.time()}]
+            state.heartbeat("host",{"devices":entries})
+            with self.assertRaises(ValueError): state.queue_revoke("host",active)
+            self.assertIn("/admin/revoke",state.dashboard())
+            state.queue_revoke("host",old)
+            restored=State(p,{"host":"secret"})
+            self.assertEqual(restored.heartbeat("host",{"devices":entries}),[old])
+            entries[0]["revoked"]=True
+            self.assertEqual(restored.heartbeat("host",{"devices":entries}),[])
+            self.assertNotIn(old,restored.dashboard())
+            self.assertIn(active,restored.dashboard())
+
+    def test_probe_calls_all_enabled_including_reserve(self):
+        with tempfile.TemporaryDirectory() as d:
+            state=State(Path(d)/"settings.json",{"host":"secret"})
+            from host.keyless_search import PROVIDERS
+            with patch.dict("relay.admin.FUNCTIONS",{k:lambda q:[{"title":q,"url":"https://example.com","snippet":q}] for k in PROVIDERS}):
+                state.probe_providers()
+                for _ in range(100):
+                    if not state.testing: break
+                    time.sleep(.01)
+            self.assertTrue(all(state.stats[k]["calls"]==1 for k in PROVIDERS))
+            self.assertIn("/admin/probe",state.dashboard())
+
     def test_gateway_credentials_not_in_url(self):
         with patch("urllib.request.build_opener") as opener:
             context=opener.return_value.open.return_value.__enter__.return_value

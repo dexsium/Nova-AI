@@ -118,7 +118,16 @@ class WSSHost:
                     rows=self.bridge.store.query("SELECT id,name,revoked FROM devices")
                     with self.bridge.activity_lock: activity=dict(self.bridge.last_seen)
                     devices=[{"id":r["id"],"name":r["name"],"revoked":bool(r["revoked"]),"last_seen":activity.get(r["id"],0)} for r in rows]
-                    post(self.settings,self.bridge.host_id,"heartbeat",{"devices":devices},timeout=8)
+                    response=post(self.settings,self.bridge.host_id,"heartbeat",{"devices":devices},timeout=8)
+                    requested=response.get("revoke",[])
+                    if isinstance(requested,list):
+                        # Only existing local inactive devices; never modify chat history.
+                        known={r["id"] for r in rows if not r["revoked"]}
+                        for device in requested[:500]:
+                            if isinstance(device,str) and valid_id(device) and device in known:
+                                with self.bridge.activity_lock: recently_active=time.time()-self.bridge.last_seen.get(device,0)<120
+                                if not recently_active:
+                                    self.bridge.store.execute("UPDATE devices SET revoked=1 WHERE id=? AND revoked=0",(device,))
                 except Exception: pass
             self.stop_event.wait(30)
     def stop(self):
