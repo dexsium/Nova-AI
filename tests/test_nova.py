@@ -157,6 +157,33 @@ class NovaTests(unittest.TestCase):
         with self.assertRaises(ValueError):Server(("0.0.0.0",0),R())
 
     @unittest.skipUnless(importlib.util.find_spec("cryptography"),"Optional TLS certificate dependency")
+    def test_tls_renewal_supports_local_and_relay_names(self):
+        from scripts.create_tls import issue_certificate
+        tls=self.root/"relay-tls"
+        path, before, _=issue_certificate("192.168.131.154",tls)
+        old_key=(tls/"host.key").read_bytes()
+        _, after, backup=issue_certificate("192.168.131.154",tls,["203.0.113.1"],renew=True)
+        from cryptography.hazmat.primitives import hashes
+        self.assertNotEqual(after.fingerprint(hashes.SHA256()),before.fingerprint(hashes.SHA256()))
+        self.assertEqual((tls/"host.key").read_bytes(),old_key)
+        self.assertTrue(backup.is_file())
+        _, same, no_backup=issue_certificate("192.168.131.154",tls,["203.0.113.1"],renew=True)
+        self.assertEqual(same.fingerprint(hashes.SHA256()),after.fingerprint(hashes.SHA256()))
+        self.assertIsNone(no_backup)
+        # Strict hostname verification against the same TLS certificate on both routes.
+        rt=Runtime(self.store,{"host_id":"tls-relay","provider_url":"http://127.0.0.1:1/v1"})
+        server=Server(("127.0.0.1",0),rt,str(path),str(tls/"host.key"))
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        import socket
+        context=ssl.create_default_context(cafile=str(path))
+        for host in ("192.168.131.154","203.0.113.1"):
+            with context.wrap_socket(socket.create_connection(("127.0.0.1",server.server_port),timeout=5),server_hostname=host) as sock:
+                self.assertTrue(sock.version().startswith("TLS"))
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            with context.wrap_socket(socket.create_connection(("127.0.0.1",server.server_port),timeout=5),server_hostname="203.0.113.2"): pass
+
+    @unittest.skipUnless(importlib.util.find_spec("cryptography"),"Optional TLS certificate dependency")
     def test_https_pairing(self):
         tls=self.root/"tls"
         subprocess.run([sys.executable,"scripts/create_tls.py","127.0.0.1",str(tls)],check=True,capture_output=True)
