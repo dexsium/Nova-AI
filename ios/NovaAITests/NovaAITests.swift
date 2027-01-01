@@ -1,9 +1,18 @@
 import XCTest
+import CoreGraphics
 import Security
 import CryptoKit
 @testable import NovaAI
 
 final class NovaAITests: XCTestCase {
+    func testDrawerOpensOnlyFromNarrowScreenEdge() {
+        let swipe=CGSize(width:160,height:10)
+        XCTAssertTrue(NovaDrawerSwipe.shouldOpen(at:5,translation:swipe,predicted:swipe,width:390))
+        XCTAssertFalse(NovaDrawerSwipe.shouldOpen(at:22,translation:swipe,predicted:swipe,width:390))
+        XCTAssertFalse(NovaDrawerSwipe.shouldOpen(at:150,translation:swipe,predicted:swipe,width:390))
+        XCTAssertFalse(NovaDrawerSwipe.canBegin(at:5,translation:CGSize(width:40,height:90)))
+        XCTAssertFalse(NovaDrawerSwipe.canBegin(at:5,translation:CGSize(width:-100,height:0)))
+    }
     func testTypingBufferPreservesTextAndSmoothsLargeBursts() {
         var buffer=NovaTypingBuffer()
         let text=String(repeating:"abc",count:180)+"\u{1F469}\u{200D}\u{1F4BB}"

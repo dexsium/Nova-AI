@@ -45,6 +45,17 @@ private struct NovaBrowserView: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
 }
+// Keep the drawer recognizer off selectable chat text.
+enum NovaDrawerSwipe {
+    static let edgeWidth:CGFloat = 14
+    static func canBegin(at x:CGFloat, translation:CGSize) -> Bool {
+        x >= 0 && x <= edgeWidth && translation.width > 0 && translation.width > abs(translation.height)*1.6
+    }
+    static func shouldOpen(at x:CGFloat, translation:CGSize, predicted:CGSize, width:CGFloat) -> Bool {
+        canBegin(at:x,translation:translation) && translation.width > 45 &&
+        (translation.width > width*0.28 || predicted.width > width*0.55)
+    }
+}
 struct RootView:View {
     @EnvironmentObject var state:NovaState
     @Environment(\.scenePhase) var phase
@@ -73,21 +84,7 @@ struct RootView:View {
                 ZStack(alignment: .leading) {
                     TabView(selection: $selection) {
                         ChatView(history: $historyOpen, historyRevision: historyRevision)
-                            .simultaneousGesture(
-                                DragGesture(minimumDistance: 18, coordinateSpace: .named("novaDrawer"))
-                                    .updating($openingOffset) { value, offset, _ in
-                                        guard !historyOpen, selection == 0, value.startLocation.x < rootGeo.size.width * 0.65,
-                                              value.translation.width > 0, value.translation.width > abs(value.translation.height) * 1.6 else { return }
-                                        offset = min(rootGeo.size.width, value.translation.width)
-                                    }
-                                    .onEnded { value in
-                                        guard !historyOpen, selection == 0, value.startLocation.x < rootGeo.size.width * 0.65,
-                                              value.translation.width > 45, value.translation.width > abs(value.translation.height) * 1.6 else { return }
-                                        if value.translation.width > rootGeo.size.width * 0.28 || value.predictedEndTranslation.width > rootGeo.size.width * 0.55 {
-                                            historyOpen = true
-                                        }
-                                    }
-                            ).tabItem {Label("Чаты",systemImage:"bubble.left.and.bubble.right")}.tag(0)
+                            .tabItem {Label("Чаты",systemImage:"bubble.left.and.bubble.right")}.tag(0)
                         ProjectsView().tabItem {Label("Проекты",systemImage:"folder")}.tag(1)
                         ComputerView().tabItem {Label("Компьютер",systemImage:"desktopcomputer")}.tag(2)
                         SettingsView().tabItem {Label("Настройки",systemImage:"gearshape")}.tag(3)
@@ -96,6 +93,27 @@ struct RootView:View {
                     .accessibilityHidden(historyOpen)
                     .allowsHitTesting(!historyOpen)
                     .blur(radius: reduceTransparency ? 0 : 22 * backdropProgress, opaque: true)
+                    // Only touches initiated in the dedicated edge strip can open history.
+                    if selection == 0 && !historyOpen {
+                        Color.clear
+                            .frame(width:NovaDrawerSwipe.edgeWidth)
+                            .frame(maxHeight:.infinity)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance:18,coordinateSpace:.named("novaDrawer"))
+                                    .updating($openingOffset) { value, offset, _ in
+                                        guard NovaDrawerSwipe.canBegin(at:value.startLocation.x,translation:value.translation) else {return}
+                                        offset=min(width,value.translation.width)
+                                    }
+                                    .onEnded { value in
+                                        if NovaDrawerSwipe.shouldOpen(at:value.startLocation.x,translation:value.translation,predicted:value.predictedEndTranslation,width:width) {
+                                            historyOpen=true
+                                        }
+                                    }
+                            )
+                            .accessibilityHidden(true)
+                            .zIndex(0.5)
+                    }
                     Group {
                         LinearGradient(
                             colors: [NovaPalette.canvas.opacity(reduceTransparency ? 1 : 0.82),
