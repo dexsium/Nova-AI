@@ -116,8 +116,18 @@ final class TrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate,
         guard challenge.protectionSpace.host == host, let trust = challenge.protectionSpace.serverTrust,
               let cert = SecTrustGetCertificateAtIndex(trust,0) else { completionHandler(.cancelAuthenticationChallenge,nil); return }
         let hash = SHA256.hash(data:SecCertificateCopyData(cert) as Data).map { String(format:"%02x",$0) }.joined()
-        if hash == fingerprint.lowercased() { completionHandler(.useCredential,URLCredential(trust:trust)) }
-        else { completionHandler(.cancelAuthenticationChallenge,nil) }
+        guard hash == fingerprint.lowercased() else {
+            completionHandler(.cancelAuthenticationChallenge,nil); return
+        }
+        // Trust only the certificate explicitly paired on the phone. Validate the
+        // connection's real hostname/IP, expiry and TLS policy using that anchor.
+        guard SecTrustSetAnchorCertificates(trust, [cert] as CFArray) == errSecSuccess,
+              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
+              SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, host as CFString)) == errSecSuccess,
+              SecTrustEvaluateWithError(trust, nil) else {
+            completionHandler(.cancelAuthenticationChallenge,nil); return
+        }
+        completionHandler(.useCredential,URLCredential(trust:trust))
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
@@ -195,16 +205,21 @@ final class API: @unchecked Sendable {
         let (selected,fresh) = await cache.read()
         if !force, fresh, let selected, selected != excluding { return selected }
         let order = fresh && selected == 1 ? [1,0] : [0,1]
-        var last: Error = APIError(message:"Компьютер недоступен")
+        var failures: [String] = []
         for index in order where index != excluding {
             try Task.checkCancellation()
             do {
                 try await probe(index)
                 await cache.success(index)
                 return index
-            } catch { last = error }
+            } catch {
+                try Task.checkCancellation()
+                let routeName = index == 0 ? "Локальная сеть" : "Удалённый доступ"
+                let ns = error as NSError
+                failures.append(routeName + ": " + error.localizedDescription + " (" + String(ns.code) + ")")
+            }
         }
-        throw last
+        throw APIError(message:failures.isEmpty ? "Компьютер недоступен" : failures.joined(separator:"\n"))
     }
     private func load<T:Decodable>(_ path: String, body: [String:Any]?, index: Int) async throws -> T {
         let (data,response)=try await routes[index].session.data(for:request(path,body:body,index:index))
