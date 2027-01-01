@@ -109,34 +109,70 @@ enum Keychain {
 final class TrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     let fingerprint: String?
     let host: String
-    init(fingerprint: String?, host: String) { self.fingerprint = fingerprint; self.host = host }
+    let identityHost: String
+    private let lock = NSLock()
+    private var lastFailure: String?
+    init(fingerprint: String?, host: String, identityHost: String) {
+        self.fingerprint = fingerprint; self.host = host; self.identityHost = identityHost
+    }
+    func clearFailure() { lock.lock(); defer { lock.unlock() }; lastFailure = nil }
+    func failure() -> String? { lock.lock(); defer { lock.unlock() }; return lastFailure }
+    private func reject(_ reason: String, _ completion: (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        lock.lock(); lastFailure = reason; lock.unlock()
+        completion(.cancelAuthenticationChallenge, nil)
+    }
+    // Relay is a TCP forwarder, not a second TLS server. Its address can change;
+    // the authenticated TLS identity is the original, explicitly paired Host.
+    // In addition to exact DER SHA-256 pinning, validate the original name and
+    // TLS trust policy with the pinned certificate as the only trust anchor.
+    static func verifyPinned(_ trust: SecTrust, fingerprint: String, identityHost: String) -> String? {
+        guard let cert = SecTrustGetCertificateAtIndex(trust, 0) else { return "Host не предоставил TLS-сертификат" }
+        let hash = SHA256.hash(data: SecCertificateCopyData(cert) as Data).map { String(format: "%02x", $0) }.joined()
+        guard hash == fingerprint.lowercased() else { return "Отпечаток TLS-сертификата не совпадает. Выполните сопряжение с действующим сертификатом Host." }
+        guard SecTrustSetAnchorCertificates(trust, [cert] as CFArray) == errSecSuccess,
+              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
+              SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, identityHost as CFString)) == errSecSuccess else {
+            return "Не удалось настроить проверку TLS-сертификата"
+        }
+        var trustError: CFError?
+        guard SecTrustEvaluateWithError(trust, &trustError) else {
+            return "Не прошла проверка TLS-сертификата для " + identityHost + ": " + (trustError.map { CFErrorCopyDescription($0) as String } ?? "неизвестная ошибка")
+        }
+        return nil
+    }
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition,URLCredential?) -> Void) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else { completionHandler(.performDefaultHandling,nil); return }
         guard let fingerprint else { completionHandler(.performDefaultHandling,nil); return }
-        guard challenge.protectionSpace.host == host, let trust = challenge.protectionSpace.serverTrust,
-              let cert = SecTrustGetCertificateAtIndex(trust,0) else { completionHandler(.cancelAuthenticationChallenge,nil); return }
-        let hash = SHA256.hash(data:SecCertificateCopyData(cert) as Data).map { String(format:"%02x",$0) }.joined()
-        guard hash == fingerprint.lowercased() else {
-            completionHandler(.cancelAuthenticationChallenge,nil); return
+        guard challenge.protectionSpace.host.caseInsensitiveCompare(host) == .orderedSame, let trust = challenge.protectionSpace.serverTrust else {
+            reject("Неожиданный TLS-адрес", completionHandler); return
         }
-        // Trust only the certificate explicitly paired on the phone. Validate the
-        // connection's real hostname/IP, expiry and TLS policy using that anchor.
-        guard SecTrustSetAnchorCertificates(trust, [cert] as CFArray) == errSecSuccess,
-              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
-              SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, host as CFString)) == errSecSuccess,
-              SecTrustEvaluateWithError(trust, nil) else {
-            completionHandler(.cancelAuthenticationChallenge,nil); return
+        if let reason = Self.verifyPinned(trust, fingerprint: fingerprint, identityHost: identityHost) {
+            reject(reason, completionHandler); return
         }
         completionHandler(.useCredential,URLCredential(trust:trust))
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
+struct NovaRoutePolicy {
+    static func order(preferRemote: Bool, selected: Int?, fresh: Bool, excluding: Int? = nil) -> [Int] {
+        let first = fresh ? (selected ?? (preferRemote ? 1 : 0)) : (preferRemote ? 1 : 0)
+        return [first, 1-first].filter { $0 != excluding }
+    }
+}
 private actor NovaRouteCache {
     private var selected: Int?
     private var checkedAt = Date.distantPast
-    func read() -> (Int?, Bool) { (selected, Date().timeIntervalSince(checkedAt) < 15) }
-    func success(_ index: Int) { selected = index; checkedAt = Date() }
-    func reset() { checkedAt = .distantPast }
+    private var preferRemote: Bool
+    private var generation = 0
+    init(preferRemote: Bool) { self.preferRemote = preferRemote }
+    func read() -> (Int?, Bool, Bool, Int) { (selected, Date().timeIntervalSince(checkedAt) < 15, preferRemote, generation) }
+    func success(_ index: Int, generation: Int) {
+        guard generation == self.generation else { return }
+        selected = index; checkedAt = Date()
+    }
+    func reset(preferRemote: Bool) {
+        self.preferRemote = preferRemote; checkedAt = .distantPast; generation += 1
+    }
     func invalidate(_ index: Int) {
         if selected == index { checkedAt = .distantPast }
     }
@@ -146,11 +182,12 @@ final class API: @unchecked Sendable {
     private struct Route: @unchecked Sendable {
         let address: String
         let session: URLSession
+        let delegate: TrustDelegate
     }
     private struct Ping: Decodable { let host_id: String }
     let endpoint: Endpoint; let token: String?
     private let routes: [Route]
-    private let cache = NovaRouteCache()
+    private let cache: NovaRouteCache
     static func validRemote(_ value: String) -> Bool {
         guard let u = URL(string: value), u.scheme == "https",
               let host = u.host, !host.isEmpty, u.user == nil, u.password == nil,
@@ -161,8 +198,10 @@ final class API: @unchecked Sendable {
         guard let value else { return false }
         return value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
     }
-    init(endpoint: Endpoint, token: String?) throws {
+    init(endpoint: Endpoint, token: String?, preferRemote: Bool = false) throws {
         self.endpoint = endpoint; self.token = token
+        self.cache = NovaRouteCache(preferRemote: preferRemote)
+        guard let identityHost = URL(string: endpoint.address)?.host else { throw APIError(message:"Некорректный адрес Host") }
         var addresses = [endpoint.address]
         if let remote = endpoint.remote_address, remote != endpoint.address {
             guard Self.validRemote(remote), Self.validPin(endpoint.fingerprint), token != nil else {
@@ -177,8 +216,8 @@ final class API: @unchecked Sendable {
             }
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 35; config.timeoutIntervalForResource = 60
-            result.append(Route(address:address, session:URLSession(configuration:config,
-                delegate:TrustDelegate(fingerprint:endpoint.fingerprint,host:host),delegateQueue:nil)))
+            let delegate = TrustDelegate(fingerprint:endpoint.fingerprint, host:host, identityHost:identityHost)
+            result.append(Route(address:address, session:URLSession(configuration:config, delegate:delegate, delegateQueue:nil), delegate:delegate))
         }
         routes = result
     }
@@ -190,33 +229,42 @@ final class API: @unchecked Sendable {
         if let body { r.httpMethod="POST"; r.setValue("application/json",forHTTPHeaderField:"Content-Type"); r.httpBody=try JSONSerialization.data(withJSONObject:body) }
         return r
     }
-    func resetRoutes() async { await cache.reset() }
+    func resetRoutes(preferRemote: Bool) async { await cache.reset(preferRemote: preferRemote) }
     private func probe(_ index: Int) async throws {
         var req = try request("/v1/ping",index:index)
-        req.timeoutInterval = 2.5
-        let (data,response) = try await routes[index].session.data(for:req)
+        req.timeoutInterval = index == 0 ? 3 : 10
+        let route = routes[index]
+        route.delegate.clearFailure()
+        let (data,response) = try await route.session.data(for:req)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               try JSONDecoder().decode(Ping.self,from:data).host_id == endpoint.host_id else {
-            throw APIError(message:"Host не подтвердил подключение")
+            throw APIError(message:"Host не подтвердил подключение (HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0))")
         }
     }
     private func choose(force: Bool = false, excluding: Int? = nil) async throws -> Int {
         guard routes.count > 1 else { return 0 }
-        let (selected,fresh) = await cache.read()
+        let (selected,fresh,preferRemote,generation) = await cache.read()
         if !force, fresh, let selected, selected != excluding { return selected }
-        let order = fresh && selected == 1 ? [1,0] : [0,1]
+        let order = NovaRoutePolicy.order(preferRemote:preferRemote, selected:selected, fresh:fresh, excluding:excluding)
         var failures: [String] = []
-        for index in order where index != excluding {
-            try Task.checkCancellation()
-            do {
-                try await probe(index)
-                await cache.success(index)
-                return index
-            } catch {
+        for index in order {
+            for attempt in 0...1 {
                 try Task.checkCancellation()
-                let routeName = index == 0 ? "Локальная сеть" : "Удалённый доступ"
-                let ns = error as NSError
-                failures.append(routeName + ": " + error.localizedDescription + " (" + String(ns.code) + ")")
+                do {
+                    try await probe(index)
+                    await cache.success(index, generation:generation)
+                    return index
+                } catch {
+                    try Task.checkCancellation()
+                    let ns = error as NSError
+                    let diagnostic = routes[index].delegate.failure()
+                    // A URLSession cancellation not caused by our own Task can be transient.
+                    // Never retry a rejected certificate as if it were a network failure.
+                    if attempt == 0, diagnostic == nil, ns.domain == NSURLErrorDomain, ns.code == NSURLErrorCancelled { continue }
+                    let routeName = index == 0 ? "Локальная сеть" : "Удалённый доступ"
+                    failures.append(routeName + " [" + routes[index].address + "]: " + (diagnostic ?? error.localizedDescription) + " (" + String(ns.code) + ")")
+                    break
+                }
             }
         }
         throw APIError(message:failures.isEmpty ? "Компьютер недоступен" : failures.joined(separator:"\n"))
@@ -227,7 +275,7 @@ final class API: @unchecked Sendable {
         return try JSONDecoder().decode(T.self,from:data)
     }
     func get<T:Decodable>(_ path: String, body: [String:Any]? = nil) async throws -> T {
-        let index = try await choose(force: body != nil)
+        let index = try await choose()
         do { return try await load(path,body:body,index:index) }
         catch {
             await cache.invalidate(index)

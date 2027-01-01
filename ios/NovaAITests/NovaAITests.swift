@@ -1,4 +1,5 @@
 import XCTest
+import Security
 @testable import NovaAI
 
 final class NovaAITests: XCTestCase {
@@ -20,6 +21,28 @@ final class NovaAITests: XCTestCase {
         XCTAssertThrowsError(try API(endpoint:pinned,token:"fixture"))
         let old = #"{"host_id":"x","address":"https://192.168.1.2:47900","fingerprint":null}"#
         XCTAssertNil(try JSONDecoder().decode(Endpoint.self,from:Data(old.utf8)).remote_address)
+    }
+    func testRoutePreferenceAndFallback() {
+        XCTAssertEqual(NovaRoutePolicy.order(preferRemote:true, selected:0, fresh:false), [1,0])
+        XCTAssertEqual(NovaRoutePolicy.order(preferRemote:false, selected:1, fresh:false), [0,1])
+        XCTAssertEqual(NovaRoutePolicy.order(preferRemote:false, selected:1, fresh:true), [1,0])
+        XCTAssertEqual(NovaRoutePolicy.order(preferRemote:true, selected:1, fresh:true, excluding:1), [0])
+    }
+    func testRelayVerifiesOriginalPinnedHostWithoutRelaySAN() throws {
+        // Self-signed Host cert with ONLY the original LAN IP in its SAN.
+        let data = try XCTUnwrap(Data(base64Encoded: "MIIBUDCB96ADAgECAgEqMAoGCCqGSM49BAMCMBYxFDASBgNVBAMMCzE5Mi4xNjguMS4yMB4XDTI2MTIwMTAwMDAwMFoXDTI3MTIwMTAwMDAwMFowFjEUMBIGA1UEAwwLMTkyLjE2OC4xLjIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARo0/HK2jewz9J56iZuPIYsHihDjkFs0gZuP6j/jCgEj4FBdXt63/m23qYKf+tVd6hrJ7SgTSV3PhA1709bY/vIozYwNDAPBgNVHREECDAGhwTAqAECMAwGA1UdEwEB/wQCMAAwEwYDVR0lBAwwCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSAAwRQIhAMEVTbs29fw3mTDQrQilYdHo8n86k77oImZIld6nvjtzAiAaEtWhK7la/3eRviH4ZFoLEjhdgF7FdtYBUhO124SWfg=="))
+        let cert = try XCTUnwrap(SecCertificateCreateWithData(nil, data as CFData))
+        let pin = "9f3fc0fed901bb13a2994f04a31f72b6c89012c6d3c556b0e5936f1743abc9a8"
+        func trust() throws -> SecTrust {
+            var value:SecTrust?
+            XCTAssertEqual(SecTrustCreateWithCertificates(cert, SecPolicyCreateSSL(true, "203.0.113.1" as CFString), &value), errSecSuccess)
+            let result = try XCTUnwrap(value)
+            XCTAssertEqual(SecTrustSetVerifyDate(result, Date(timeIntervalSince1970:1798761600) as CFDate), errSecSuccess)
+            return result
+        }
+        XCTAssertNil(TrustDelegate.verifyPinned(try trust(), fingerprint:pin, identityHost:"192.168.1.2"))
+        XCTAssertNotNil(TrustDelegate.verifyPinned(try trust(), fingerprint:pin, identityHost:"203.0.113.1"))
+        XCTAssertNotNil(TrustDelegate.verifyPinned(try trust(), fingerprint:String(repeating:"0", count:64), identityHost:"192.168.1.2"))
     }
     func testRejectHTTP() throws {
         XCTAssertThrowsError(try API(endpoint:Endpoint(host_id:"x",address:"http://192.168.1.2:47900",fingerprint:nil),token:nil))

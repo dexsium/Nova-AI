@@ -37,23 +37,33 @@ import Network
     private var api:API?
     private var watcher:Task<Void,Never>?
     private let networkMonitor = NWPathMonitor()
+    private var preferRemote = false
+    private var refreshTask: Task<Void,Never>?
+    private var refreshAgain = false
+    private var reconnectTask: Task<Void,Never>?
+    private var reconnectDelay: UInt64 = 3
+    private var connectionError: String?
     init() {
         if let d=UserDefaults.standard.data(forKey:"hosts"), let list=try? JSONDecoder().decode([Endpoint].self,from:d) { endpoints=list }
         if let first=endpoints.first { select(first) }
-        networkMonitor.pathUpdateHandler = { [weak self] _ in
+        networkMonitor.pathUpdateHandler = { [weak self] path in
+            let remoteFirst = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
             Task { @MainActor in
                 guard let self else { return }
-                await self.api?.resetRoutes()
+                self.preferRemote = remoteFirst
+                await self.api?.resetRoutes(preferRemote: remoteFirst)
+                self.reconnectTask?.cancel(); self.reconnectTask = nil
+                self.reconnectDelay = 3
                 await self.refresh()
             }
         }
         networkMonitor.start(queue:DispatchQueue(label:"NovaAI.Network"))
     }
-    deinit { networkMonitor.cancel() }
+    deinit { networkMonitor.cancel(); reconnectTask?.cancel(); refreshTask?.cancel() }
     func select(_ endpoint:Endpoint) {
-        watcher?.cancel(); api=nil; current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;availablePlugins=[];selectedPlugin=nil;attachments=[]
+        watcher?.cancel(); reconnectTask?.cancel(); reconnectTask=nil; reconnectDelay=3; api=nil; current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;availablePlugins=[];selectedPlugin=nil;attachments=[]
         guard let token=Keychain.get(endpoint.host_id) else { error="Компьютер не сопряжён"; return }
-        do { api=try API(endpoint:endpoint,token:token); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
+        do { api=try API(endpoint:endpoint,token:token,preferRemote:preferRemote); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
     }
     func pair(_ invite:Invitation) async {
         guard invite.expires>Date().timeIntervalSince1970 else { error="Приглашение истекло"; return }
@@ -74,7 +84,7 @@ import Network
         } catch { self.error=error.localizedDescription }
     }
     func disconnect() {
-        watcher?.cancel(); api=nil; connected=false
+        watcher?.cancel(); reconnectTask?.cancel(); reconnectTask=nil; api=nil; connected=false
         if let ep=current { Keychain.delete(ep.id); endpoints.removeAll {$0.id==ep.id}; UserDefaults.standard.set(try? JSONEncoder().encode(endpoints),forKey:"hosts") }
         current=nil; activeChat=nil; messages=[];events=[];liveContent="";chats=[];jobs=[];selectedPlugin=nil;availablePlugins=[];attachments=[]
     }
@@ -90,7 +100,7 @@ import Network
         guard ep.remote_address != value else { return }
         var updated=ep; updated.remote_address=value
         do {
-            let client=try API(endpoint:updated,token:token)
+            let client=try API(endpoint:updated,token:token,preferRemote:preferRemote)
             endpoints=endpoints.map { $0.id == ep.id ? updated : $0 }
             UserDefaults.standard.set(try JSONEncoder().encode(endpoints),forKey:"hosts")
             current=updated; api=client
@@ -105,23 +115,69 @@ import Network
     private func loadCache() {
         if let u=cacheURL,let d=try? Data(contentsOf:u),let v=try? JSONDecoder().decode([Chat].self,from:d) {chats=v}
     }
-    func refresh() async {
-        guard let api else {return}
+    func refresh(reportErrors: Bool = true) async {
+        if let task = refreshTask {
+            refreshAgain = true
+            await task.value
+            return
+        }
+        // Independent, single-flight refresh: view cancellation or competing
+        // network/foreground notifications must not cancel the active probe.
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            repeat {
+                self.refreshAgain = false
+                await self.refreshOnce(reportErrors: reportErrors)
+            } while self.refreshAgain && !Task.isCancelled
+            self.refreshTask = nil
+        }
+        refreshTask = task
+        await task.value
+    }
+    private func retryConnection() {
+        guard api != nil, !connected, reconnectTask == nil else { return }
+        let delay = reconnectDelay
+        reconnectDelay = min(delay * 2, 20)
+        reconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.reconnectTask = nil
+            await self.refresh(reportErrors: false)
+        }
+    }
+    private func refreshOnce(reportErrors: Bool) async {
+        guard let api else { return }
         do {
-            let status:HostStatus=try await api.get("/v1/status")
-            guard status.host_id==current?.id else {throw APIError(message:"Неверный Host")}
-            connected=true;strata=status.strata;models=status.models
-            if let remote=status.remote_address, API.validRemote(remote), API.validPin(current?.fingerprint),
-               current?.remote_address != remote, (activeJob == nil || activeJob?.terminal == true), self.api === api {
+            let status:HostStatus = try await api.get("/v1/status")
+            guard self.api === api, !Task.isCancelled else { return }
+            guard status.host_id == current?.id else { throw APIError(message:"Неверный Host") }
+            // Persist the authenticated relay address before loading other data,
+            // so losing Wi-Fi during first sync cannot lose remote configuration.
+            if let remote = status.remote_address, API.validRemote(remote), API.validPin(current?.fingerprint),
+               current?.remote_address != remote, (activeJob == nil || activeJob?.terminal == true) {
                 configureRemote(remote)
+                if self.api !== api { refreshAgain = true; return }
             }
-            availablePlugins=(status.internet_tools ?? []).compactMap(NovaPlugin.init(rawValue:))
-            if let selectedPlugin, !availablePlugins.contains(selectedPlugin) { self.selectedPlugin=nil }
-            if !models.contains(where:{$0.id==model}) {model=models.first?.id ?? ""}
-            chats=try await api.get("/v1/chats"); jobs=try await api.get("/v1/jobs");projects=try await api.get("/v1/projects")
-            approvals=try await api.get("/v1/approvals")
-            if let u=cacheURL,let d=try? JSONEncoder().encode(chats) {try? d.write(to:u,options:[.atomic,.completeFileProtection])}
-        } catch {connected=false; self.error=error.localizedDescription}
+            let newChats:[Chat] = try await api.get("/v1/chats")
+            let newJobs:[Job] = try await api.get("/v1/jobs")
+            let newProjects:[Project] = try await api.get("/v1/projects")
+            let newApprovals:[Approval] = try await api.get("/v1/approvals")
+            guard self.api === api, !Task.isCancelled else { return }
+            connected = true; strata = status.strata; models = status.models
+            reconnectTask?.cancel(); reconnectTask = nil; reconnectDelay = 3
+            if let connectionError, error == connectionError { error = "" }
+            connectionError = nil
+            availablePlugins = (status.internet_tools ?? []).compactMap(NovaPlugin.init(rawValue:))
+            if let selectedPlugin, !availablePlugins.contains(selectedPlugin) { self.selectedPlugin = nil }
+            if !models.contains(where:{$0.id==model}) { model = models.first?.id ?? "" }
+            chats = newChats; jobs = newJobs; projects = newProjects; approvals = newApprovals
+            if let u=cacheURL,let d=try? JSONEncoder().encode(chats) { try? d.write(to:u,options:[.atomic,.completeFileProtection]) }
+        } catch {
+            guard self.api === api, !Task.isCancelled else { return }
+            connected = false
+            if reportErrors { connectionError = error.localizedDescription; self.error = error.localizedDescription }
+            retryConnection()
+        }
     }
     private func messageCache(_ chat:String)->URL? {
         guard let host=current?.id else{return nil}
