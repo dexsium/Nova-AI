@@ -206,8 +206,24 @@ import Network
         let folder=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
         return folder.appendingPathComponent("messages-"+host+"-"+chat+".json")
     }
+    private func imageCache(_ chat:String)->URL? {
+        messageCache(chat)?.deletingPathExtension().appendingPathExtension("images.json")
+    }
+    private func sentImages(_ chat:String)->[SentImages] {
+        guard let url=imageCache(chat),let data=try? Data(contentsOf:url),let saved=try? JSONDecoder().decode([SentImages].self,from:data) else{return []}
+        return saved
+    }
+    private func rememberImages(_ images:[MessageImage],job:Job) throws {
+        guard !images.isEmpty,let url=imageCache(job.chat) else{return}
+        var saved=sentImages(job.chat);saved.removeAll{$0.job==job.id}
+        saved.append(SentImages(job:job.id,created:job.created,prompt:job.prompt,images:images))
+        try FileManager.default.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try JSONEncoder().encode(saved).write(to:url,options:[.atomic,.completeFileProtection])
+    }
+    private func withImages(_ rows:[Message],chat:String)->[Message] {SentImages.attach(sentImages(chat),to:rows)}
     private func saveMessages(_ chat:String) {
-        if let u=messageCache(chat),let d=try? JSONEncoder().encode(messages){try? d.write(to:u,options:[.atomic,.completeFileProtection])}
+        let textOnly=messages.map { message in var copy=message;copy.images=nil;return copy }
+        if let u=messageCache(chat),let d=try? JSONEncoder().encode(textOnly){try? d.write(to:u,options:[.atomic,.completeFileProtection])}
     }
     func updateChat(_ id:String,fields:[String:Any]) async {
         guard let api else{return}
@@ -217,17 +233,18 @@ import Network
     func open(_ chat:Chat) async {
         newChat();activeChat=chat.id
         if let latest = jobs.filter({$0.chat == chat.id}).max(by: {$0.created < $1.created}), let id=latest.project, projects.contains(where: {$0.id == id}) { project=id }
-        if let u=messageCache(chat.id),let d=try? Data(contentsOf:u),let v=try? JSONDecoder().decode([Message].self,from:d){messages=v}
+        if let u=messageCache(chat.id),let d=try? Data(contentsOf:u),let v=try? JSONDecoder().decode([Message].self,from:d){messages=withImages(v,chat:chat.id)}
         guard let api else{return}
         do {
-            messages=try await api.get("/v1/chats/"+chat.id+"/messages");saveMessages(chat.id)
+            let rows:[Message]=try await api.get("/v1/chats/"+chat.id+"/messages");messages=withImages(rows,chat:chat.id);saveMessages(chat.id)
             if let job=jobs.first(where:{$0.chat==chat.id && !$0.terminal}) {watch(job)}
         } catch {self.error=error.localizedDescription}
     }
     func send(_ prompt:String) async {
         guard let api,!model.isEmpty,!prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {error="Выберите доступную модель";return}
         busy=true;defer {busy=false}
-        var body:[String:Any]=["request_id":UUID().uuidString,"prompt":prompt,"model":model,"mode":project == nil ? "chat" : "auto","options":["temperature":temperature,"max_tokens":maxTokens,"attachments":attachments.map{["name":$0.name,"mime":$0.mime,"data":$0.data.base64EncodedString()]}]]
+        let submitted=attachments
+        var body:[String:Any]=["request_id":UUID().uuidString,"prompt":prompt,"model":model,"mode":project == nil ? "chat" : "auto","options":["temperature":temperature,"max_tokens":maxTokens,"attachments":submitted.map{["name":$0.name,"mime":$0.mime,"data":$0.data.base64EncodedString()]}]]
         if ["low","medium","high"].contains(reasoningEffort), var options=body["options"] as? [String:Any] {
             options["reasoning_effort"]=reasoningEffort; body["options"]=options
         }
@@ -235,8 +252,16 @@ import Network
         if let activeChat {body["chat"]=activeChat}
         if let project {body["project"]=project}
         do {
-            let job:Job=try await api.get("/v1/jobs",body:body);activeChat=job.chat;attachments=[];selectedPlugin=nil
-            messages=try await api.get("/v1/chats/"+job.chat+"/messages");saveMessages(job.chat);watch(job)
+            let job:Job=try await api.get("/v1/jobs",body:body)
+            guard self.api === api else{return}
+            activeChat=job.chat
+            let images=submitted.filter{$0.mime.hasPrefix("image/")}.map{MessageImage(name:$0.name,mime:$0.mime,data:$0.data)}
+            do {try rememberImages(images,job:job)} catch {self.error="Не удалось сохранить фотографии в истории: "+error.localizedDescription}
+            let sentIDs=Set(submitted.map(\.id));attachments.removeAll{sentIDs.contains($0.id)};selectedPlugin=nil
+            defer {if self.api === api && self.activeChat==job.chat {watch(job)}}
+            let rows:[Message]=try await api.get("/v1/chats/"+job.chat+"/messages")
+            guard self.api === api,self.activeChat==job.chat else{return}
+            messages=withImages(rows,chat:job.chat);saveMessages(job.chat)
         } catch {self.error=error.localizedDescription}
     }
     func watch(_ job:Job) {
@@ -261,7 +286,7 @@ import Network
                         if self.activeChat==updated.chat {
                             let finalMessages:[Message]=try await api.get("/v1/chats/"+updated.chat+"/messages")
                             guard !Task.isCancelled,self.activeJob?.id==job.id,self.activeChat==updated.chat else{return}
-                            self.messages=finalMessages
+                            self.messages=self.withImages(finalMessages,chat:updated.chat)
                             self.saveMessages(updated.chat)
                         }
                         // Keep the live answer visible until the final message is ready.

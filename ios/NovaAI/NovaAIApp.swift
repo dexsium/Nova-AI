@@ -6,6 +6,7 @@ import LocalAuthentication
 import UserNotifications
 import SafariServices
 import PhotosUI
+import Photos
 
 @main struct NovaAIApp: App {
     @UIApplicationDelegateAdaptor(PushDelegate.self) var pushDelegate
@@ -320,8 +321,9 @@ struct ChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var composerFocused: Bool
     private var running: Bool { state.activeJob.map { !$0.terminal } ?? false }
+    private var hasImage: Bool { state.attachments.contains{$0.mime.hasPrefix("image/")} }
     private var canSend: Bool {
-        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.busy && !importingPhotos && state.connected && !state.model.isEmpty
+        (!prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImage) && !state.busy && !importingPhotos && state.connected && !state.model.isEmpty
     }
     private var connection: String {
         state.connected ? "Подключен" : (state.current?.relay_url != nil ? "Переподключение…" : "Нет соединения")
@@ -603,14 +605,28 @@ struct ChatView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack {
                         ForEach(state.attachments) { attachment in
-                            Button { state.attachments.removeAll { $0.id == attachment.id } } label: {
-                                Label(attachment.name, systemImage: "xmark.circle.fill")
-                                    .font(.caption).lineLimit(1).padding(8)
-                                    .background(NovaPalette.canvas, in: Capsule())
-                            }.buttonStyle(.plain)
+                            if attachment.mime.hasPrefix("image/"),let image=UIImage(data:attachment.data) {
+                                Image(uiImage:image).resizable().scaledToFill().frame(width:76,height:76)
+                                    .clipShape(RoundedRectangle(cornerRadius:12))
+                                    .overlay(alignment:.topTrailing) {
+                                        Button {state.attachments.removeAll{$0.id==attachment.id}} label:{
+                                            Image(systemName:"xmark.circle.fill").font(.title2).symbolRenderingMode(.palette).foregroundStyle(.white,.black.opacity(0.7))
+                                        }.buttonStyle(.plain).accessibilityLabel("Удалить изображение")
+                                    }
+                            } else {
+                                Button { state.attachments.removeAll { $0.id == attachment.id } } label: {
+                                    Label(attachment.name, systemImage: "xmark.circle.fill")
+                                        .font(.caption).lineLimit(1).padding(8)
+                                        .background(NovaPalette.canvas, in: Capsule())
+                                }.buttonStyle(.plain)
+                            }
                         }
                     }
                 }.simultaneousGesture(TapGesture().onEnded { composerFocused = false })
+                if hasImage && prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+                    Button {prompt="Проанализируй изображение. Опиши, что на нём видно."} label:{Label("Анализ изображения",systemImage:"viewfinder").font(.caption.weight(.medium))}
+                        .buttonStyle(.bordered).tint(NovaPalette.accent).frame(maxWidth:.infinity,alignment:.leading)
+                }
             }
             TextField("Спроси что угодно", text: $prompt, axis: .vertical)
                 .font(.body).lineLimit(1...6)
@@ -654,7 +670,7 @@ struct ChatView: View {
                         composerFocused = false
                         Task { await state.stop(job.id) }
                     } else if canSend {
-                        let text = prompt
+                        let text = prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && hasImage ? "Проанализируй изображение. Опиши, что на нём видно, включая важные детали и текст." : prompt
                         composerFocused = false
                         autoFollow = true
                         prompt = ""
@@ -740,18 +756,31 @@ private struct NovaMessageText: View {
 }
 struct MessageView: View {
     let message: Message
+    @State private var selectedImage: MessageImage?
     private var isUser: Bool { message.role == "user" }
     var body: some View {
         if isUser {
             HStack(alignment: .top, spacing: 0) {
                 Spacer(minLength: 60)
-                Text(message.content)
-                    .font(.body).lineSpacing(4)
-                    .multilineTextAlignment(.leading).textSelection(.enabled)
-                    .padding(.horizontal, 16).padding(.vertical, 12)
-                    .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 20))
-                    .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(NovaPalette.line) }
-                    .contextMenu { Button { UIPasteboard.general.string = message.content } label: { Label("Копировать", systemImage: "doc.on.doc") } }
+                VStack(alignment:.trailing,spacing:8) {
+                    ForEach(message.images ?? []) { photo in
+                        if let image=UIImage(data:photo.data) {
+                            Button {selectedImage=photo} label:{
+                                Image(uiImage:image).resizable().scaledToFit().frame(maxWidth:280,maxHeight:320)
+                                    .clipShape(RoundedRectangle(cornerRadius:16))
+                            }.buttonStyle(.plain).accessibilityLabel("Открыть изображение")
+                        }
+                    }
+                    if !message.content.isEmpty {
+                        Text(message.content)
+                            .font(.body).lineSpacing(4)
+                            .multilineTextAlignment(.leading).textSelection(.enabled)
+                            .padding(.horizontal, 16).padding(.vertical, 12)
+                            .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 20))
+                            .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(NovaPalette.line) }
+                            .contextMenu { Button { UIPasteboard.general.string = message.content } label: { Label("Копировать", systemImage: "doc.on.doc") } }
+                    }
+                }.fullScreenCover(item:$selectedImage) { photo in NovaPhotoViewer(photo:photo) }
             }.frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             VStack(alignment: .leading, spacing: 11) {
@@ -767,6 +796,47 @@ struct MessageView: View {
         }
     }
 }
+
+private struct NovaPhotoViewer: View {
+    let photo: MessageImage
+    @Environment(\.dismiss) private var dismiss
+    @State private var saving=false
+    @State private var result: String?
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let image=UIImage(data:photo.data) {
+                Image(uiImage:image).resizable().scaledToFit().padding(8)
+            }
+            VStack {
+                HStack {
+                    Button {dismiss()} label:{Image(systemName:"xmark").frame(width:46,height:46)}
+                        .accessibilityLabel("Закрыть изображение")
+                    Spacer()
+                    Button {Task{await save()}} label:{
+                        if saving {ProgressView().frame(width:46,height:46)}
+                        else {Image(systemName:"arrow.down.to.line").frame(width:46,height:46)}
+                    }.disabled(saving).accessibilityLabel("Скачать изображение")
+                }.font(.title3.weight(.semibold)).foregroundStyle(.white).buttonStyle(.plain).padding(.horizontal,16).padding(.top,8)
+                Spacer()
+            }
+        }.preferredColorScheme(.dark)
+            .alert("Изображение",isPresented:Binding(get:{result != nil},set:{if !$0{result=nil}})) {Button("Хорошо"){result=nil}} message:{Text(result ?? "")}
+    }
+    @MainActor private func save() async {
+        guard !saving else{return};saving=true;defer{saving=false}
+        let permission=await PHPhotoLibrary.requestAuthorization(for:.addOnly)
+        guard permission == .authorized || permission == .limited else{result="Разреши добавление фотографий в настройках iPhone.";return}
+        do {
+            let data=photo.data
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetCreationRequest.forAsset().addResource(with:.photo,data:data,options:nil)
+            }
+            result="Изображение сохранено в Фото."
+        } catch {result="Не удалось сохранить изображение: "+error.localizedDescription}
+    }
+}
+
 private enum NovaGreeting {
     static let lines = [
         "Большие идеи начинаются с простого вопроса.",

@@ -4,6 +4,17 @@ import CryptoKit
 @testable import NovaAI
 
 final class NovaAITests: XCTestCase {
+    func testSentImageHistoryMatchesExactUserMessage() throws {
+        let photo=MessageImage(name:"camera.jpg",mime:"image/jpeg",data:Data([1,2,3]))
+        let saved=SentImages(job:"job-1",created:100.125,prompt:"same",images:[photo])
+        let rows=[Message(id:1,role:"user",content:"same",created:99),Message(id:2,role:"user",content:"same",created:100.125),Message(id:3,role:"assistant",content:"same",created:100.125)]
+        let restored=try JSONDecoder().decode([SentImages].self,from:JSONEncoder().encode([saved]))
+        let merged=SentImages.attach(restored,to:rows)
+        XCTAssertNil(merged[0].images);XCTAssertEqual(merged[1].images,[photo]);XCTAssertNil(merged[2].images)
+        let legacy=try JSONDecoder().decode(Message.self,from:Data(#"{"id":1,"role":"user","content":"old"}"#.utf8))
+        XCTAssertNil(legacy.created);XCTAssertNil(legacy.images)
+    }
+
     func testRelayEnvelopePythonInteroperability() throws {
         let metadata=["host":"00000000-0000-0000-0000-000000000001","credential":"00000000-0000-0000-0000-000000000002","id":"00000000-0000-0000-0000-000000000003","kind":"pair"]
         let encrypted=try XCTUnwrap(Data(base64Encoded:"AAECAwQFBgcICQoLyIuKURwoqgvjoVabvsLPbUzPgrxeYO0QGlo4OWSe"))

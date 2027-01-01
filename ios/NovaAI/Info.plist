@@ -7,6 +7,8 @@
         <key>CFBundleURLName</key><string>com.novaai.mobile.pair</string>
         <key>CFBundleURLSchemes</key><array><string>novaai</string></array>
     </dict></array>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>Сохранение изображений из чатов Nova AI в Фото.</string>
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
 </dict>

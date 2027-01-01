@@ -32,7 +32,23 @@ enum NovaPlugin: String, Identifiable {
 }
 struct Project: Codable, Identifiable { let id: String; let name: String; let path: String; let mode: String }
 struct Chat: Codable, Identifiable { let id: String; let title: String; let model: String; let archived: Int; let pinned: Int; let updated: Double }
-struct Message: Codable, Identifiable { let id: Int; let role: String; let content: String }
+struct MessageImage: Codable, Identifiable, Equatable {
+    var id = UUID(); let name: String; let mime: String; let data: Data
+}
+struct Message: Codable, Identifiable {
+    let id: Int; let role: String; let content: String; var created: Double? = nil
+    var images: [MessageImage]? = nil
+}
+struct SentImages: Codable {
+    let job: String; let created: Double; let prompt: String; let images: [MessageImage]
+    static func attach(_ saved: [SentImages], to messages: [Message]) -> [Message] {
+        messages.map { message in
+            guard message.role == "user", let time = message.created,
+                  let match = saved.first(where: { abs($0.created-time) < 0.00001 && $0.prompt == message.content }) else { return message }
+            var copy = message; copy.images = match.images; return copy
+        }
+    }
+}
 struct Job: Codable, Identifiable {
     let id: String; let chat: String; let project: String?; let mode: String; let model: String
     let prompt: String; let status: String; let created: Double; let updated: Double; let result: String?
