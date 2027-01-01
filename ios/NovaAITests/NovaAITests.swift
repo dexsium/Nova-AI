@@ -1,8 +1,26 @@
 import XCTest
 import Security
+import CryptoKit
 @testable import NovaAI
 
 final class NovaAITests: XCTestCase {
+    func testRelayEnvelopePythonInteroperability() throws {
+        let metadata=["host":"00000000-0000-0000-0000-000000000001","credential":"00000000-0000-0000-0000-000000000002","id":"00000000-0000-0000-0000-000000000003","kind":"pair"]
+        let encrypted=try XCTUnwrap(Data(base64Encoded:"AAECAwQFBgcICQoLyIuKURwoqgvjoVabvsLPbUzPgrxeYO0QGlo4OWSe"))
+        let key=NovaRelayClient.key("fixture-token-for-nova-relay-crypto-test-only")
+        let sealed=try AES.GCM.SealedBox(combined:encrypted)
+        XCTAssertEqual(String(data:try AES.GCM.open(sealed,using:key,authenticating:NovaRelayClient.aad(metadata,"response")),encoding:.utf8),#"{"status":200}"#)
+        XCTAssertThrowsError(try AES.GCM.open(sealed,using:key,authenticating:NovaRelayClient.aad(metadata,"request")))
+    }
+    func testRelayPairLink() throws {
+        let invite=RelayInvitation(version:2,host_id:"00000000-0000-0000-0000-000000000001",relay_url:"wss://relay.example.test/v2/ws",credential_id:"00000000-0000-0000-0000-000000000002",invitation:String(repeating:"a",count:43),expires:Date().timeIntervalSince1970+600)
+        let encoded=try JSONEncoder().encode(invite).base64EncodedString().replacingOccurrences(of:"+",with:"-").replacingOccurrences(of:"/",with:"_").replacingOccurrences(of:"=",with:"")
+        XCTAssertEqual(try RelayInvitation.parse("https://relay.example.test/pair#"+encoded).id,invite.id)
+        XCTAssertEqual(try RelayInvitation.parse("novaai://pair?data="+encoded).host_id,invite.host_id)
+        XCTAssertThrowsError(try RelayInvitation.parse("https://fake.example.test/pair#"+encoded))
+        XCTAssertFalse(NovaRelayClient.validURL("ws://relay.example.test/v2/ws"))
+        XCTAssertFalse(NovaRelayClient.validURL("wss://relay.example.test:444/v2/ws"))
+    }
     func testDecodeEvent() throws {
         let json = #"{"seq":1,"job":"a","kind":"content","payload":{"text":"Привет"},"created":1}"#
         let event = try JSONDecoder().decode(AgentEvent.self,from:Data(json.utf8))

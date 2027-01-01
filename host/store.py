@@ -12,6 +12,8 @@ class Store:
             db.executescript("""
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS invites(hash TEXT PRIMARY KEY, expires REAL);
+            CREATE TABLE IF NOT EXISTS relay_invites(id TEXT PRIMARY KEY, hash TEXT NOT NULL, expires REAL);
+            CREATE TABLE IF NOT EXISTS relay_seen(credential TEXT NOT NULL, request_id TEXT NOT NULL, expires REAL, PRIMARY KEY(credential,request_id));
             CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name TEXT,hash TEXT UNIQUE,created REAL,revoked INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,title TEXT,model TEXT,created REAL,updated REAL,archived INTEGER DEFAULT 0,pinned INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,chat TEXT,role TEXT,content TEXT,created REAL);

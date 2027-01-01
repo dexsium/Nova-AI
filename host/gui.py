@@ -136,7 +136,7 @@ class App:
         self.remember()
         r=self.init()
         if r.returncode:return self.output(r.stderr)
-        args=["serve","--bind",self.bind.get(),"--port",self.port.get()]
+        args=["serve","--bind",self.bind.get(),"--port",self.port.get(),"--external-relay"]
         if self.cert.get() and self.key.get(): args+=["--cert",self.cert.get(),"--key",self.key.get()]
         self.process=subprocess.Popen([sys.executable,"-u","-m","host.cli",*args],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",env={**os.environ,"PYTHONIOENCODING":"utf-8"})
         proc=self.process
@@ -144,6 +144,12 @@ class App:
             for line in proc.stdout:self.root.after(0,self.output,line.rstrip("\r\n"))
         threading.Thread(target=reader,daemon=True).start()
         try:
+            from relay.wss_host import load_settings as load_wss,WSSHost,HostBridge
+            wss=load_wss()
+            if wss:
+                bridge=HostBridge(Store(home()/"nova.db"),load()["host_id"],self.bind.get(),self.port.get(),self.cert.get() or None)
+                self.tunnel=WSSHost(wss,bridge,lambda msg:self.root.after(0,self.output,msg)); self.tunnel.start()
+                return
             from relay.tunnel import Tunnel,load_settings
             settings=load_settings()
             if settings:
@@ -152,7 +158,7 @@ class App:
                 self.tunnel=Tunnel(settings,self.bind.get(),self.port.get(),
                                    lambda msg:self.root.after(0,self.output,msg))
                 self.tunnel.start()
-        except (OSError,ValueError,KeyError) as exc: self.output("[Relay] "+str(exc))
+        except (OSError,ValueError,KeyError,ImportError) as exc: self.output("[Relay] "+str(exc))
     def stop(self):
         if self.tunnel:
             self.tunnel.stop();self.tunnel=None
@@ -165,6 +171,15 @@ class App:
             self.output(r.stdout+r.stderr); self.output("Перезапустите Host. Профили команд задаются CLI.")
     def invite(self):
         from tkinter.simpledialog import askstring
+        try:
+            from relay.wss_host import load_settings as load_wss
+            if load_wss():
+                self.init(); r=self.cmd("relay-invite")
+                if r.returncode: self.output(r.stderr); return
+                link=r.stdout.strip(); self.put_clipboard(link)
+                messagebox.showinfo("Nova AI", "Одноразовая ссылка скопирована. Отправьте её только своему iPhone. Действует 15 минут.")
+                return
+        except (OSError,ValueError,ImportError) as exc: self.output(str(exc)); return
         address=askstring("Сопряжение","HTTPS-адрес Host:")
         if not address:return
         self.init(); args=["invite","--address",address]
@@ -177,4 +192,6 @@ class App:
         except Exception as e:self.output(str(e))
     def close(self): self.remember();self.stop();self.root.destroy()
 if __name__=="__main__":
-    root=tk.Tk(); App(root);root.mainloop()
+    root=tk.Tk(); app=App(root)
+    if "--autostart" in sys.argv: root.after(300,app.start)
+    root.mainloop()

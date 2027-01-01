@@ -1,0 +1,26 @@
+# Replace relay.example.com before use. DNS must resolve to the VPS.
+relay.example.com {
+    header {
+        Referrer-Policy no-referrer
+        X-Content-Type-Options nosniff
+        Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+        Cache-Control no-store
+    }
+    handle /v2/ws {
+        reverse_proxy 127.0.0.1:8790
+    }
+    handle /pair {
+        root * /opt/nova-ai/relay/web
+        rewrite * /pair.html
+        file_server
+    }
+    handle /pair.js {
+        root * /opt/nova-ai/relay/web
+        file_server
+    }
+    handle /pair.css {
+        root * /opt/nova-ai/relay/web
+        file_server
+    }
+    respond 404
+}

@@ -51,6 +51,7 @@ struct RootView:View {
     @State private var unlocked=false
     @State private var historyOpen = false
     @State private var browserPage: NovaBrowserPage?
+    @State private var incomingRelayInvite: RelayInvitation?
     @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.22))) private var drawerOffset: CGFloat = 0
     @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.22))) private var openingOffset: CGFloat = 0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -156,6 +157,12 @@ struct RootView:View {
             browserPage = page
             return .handled
         })
+        .onOpenURL { url in
+            guard url.scheme?.lowercased()=="novaai" else {return}
+            do { incomingRelayInvite=try RelayInvitation.parse(url.absoluteString) }
+            catch { state.error=error.localizedDescription }
+        }
+        .sheet(item:$incomingRelayInvite) { invite in PairView(initialInvite:invite) }
         .fullScreenCover(item: $browserPage) { page in
             NovaBrowserView(page: page, close: { browserPage = nil })
                 .ignoresSafeArea()
@@ -169,6 +176,8 @@ struct RootView:View {
 }
 struct PairView:View {
     @EnvironmentObject var state:NovaState
+    @Environment(\.dismiss) private var dismiss
+    var initialInvite:RelayInvitation? = nil
     @State private var address=""
     @State private var invitation=""
     @State private var pasted=""
@@ -182,18 +191,36 @@ struct PairView:View {
                     Image(systemName:"sparkles.rectangle.stack").font(.system(size:58,weight:.thin)).foregroundStyle(NovaPalette.accent)
                     Text("Ваш ИИ,\nваш компьютер").font(.system(.largeTitle,design:.rounded,weight:.bold))
                     Text("Подключите Nova AI Host, чтобы общаться с локальной моделью и управлять проектами.").foregroundStyle(.secondary)
+                    if let invite=initialInvite {
+                        Text("Защищённое подключение Nova Relay").font(.headline)
+                        Text(URL(string:invite.relay_url)?.host ?? "Nova Relay").font(.caption).foregroundStyle(.secondary)
+                        Button("Подключить компьютер") {pairFocused=nil;Task{if await state.pairRelay(invite){dismiss()}}}.buttonStyle(.borderedProminent).disabled(state.busy)
+                    }
                     Button {pairFocused=nil;scanning=true} label:{Label("Сканировать QR-код",systemImage:"qrcode.viewfinder").frame(maxWidth:.infinity)}.buttonStyle(.borderedProminent).tint(NovaPalette.accent)
                     TextField("HTTPS-адрес Host",text:$address).focused($pairFocused, equals: .address).textContentType(.URL).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().padding(12).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
                     SecureField("Одноразовое приглашение",text:$invitation).focused($pairFocused, equals: .invitation).padding(12).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
-                    Button("Подключить"){pairFocused=nil;Task{await state.pair(address:address,invitation:invitation)}}.buttonStyle(.bordered).disabled(address.isEmpty || invitation.isEmpty || state.busy)
-                    TextField("Или вставьте JSON приглашения",text:$pasted,axis:.vertical).focused($pairFocused, equals: .pasted).padding(12).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
-                    Button("Импортировать приглашение"){pairFocused=nil;parse(pasted)}.disabled(pasted.isEmpty)
-                    if state.busy{ProgressView()}
+                    Button("Подключить"){pairFocused=nil;Task{if await state.pair(address:address,invitation:invitation){dismiss()}}}.buttonStyle(.bordered).disabled(address.isEmpty || invitation.isEmpty || state.busy)
+                    TextField("Вставьте ссылку или JSON приглашения",text:$pasted,axis:.vertical).focused($pairFocused, equals: .pasted).padding(12).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
+                    Button("Импортировать приглашение"){pairFocused=nil;parse(pasted)}.disabled(pasted.isEmpty || state.busy)
+                    if state.busy{ProgressView("Подключение к компьютеру…")}
+                    if !state.pairingError.isEmpty { Text(state.pairingError).font(.footnote).foregroundStyle(.red).textSelection(.enabled) }
                 }.padding(24)
             }.scrollDismissesKeyboard(.immediately).navigationTitle("Nova AI").toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Готово") { pairFocused=nil } } }.sheet(isPresented:$scanning){QRScanner{value in scanning=false;parse(value)}}
         }
     }
-    private func parse(_ value:String){do{let invite=try JSONDecoder().decode(Invitation.self,from:Data(value.utf8));Task{await state.pair(invite)}}catch{state.error="Некорректное приглашение"}}
+    private func parse(_ raw:String) {
+        let value=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+        state.pairingError=""
+        do {
+            if value.lowercased().hasPrefix("novaai:") || value.lowercased().hasPrefix("https:") || value.contains("relay_url") {
+                let invite=try RelayInvitation.parse(value)
+                Task {if await state.pairRelay(invite){dismiss()}}
+            } else {
+                let invite=try JSONDecoder().decode(Invitation.self,from:Data(value.utf8))
+                Task {if await state.pair(invite){dismiss()}}
+            }
+        } catch {state.pairingError=(error as? APIError)?.message ?? "Некорректное приглашение. Вставьте ссылку целиком."}
+    }
 }
 struct QRScanner:UIViewControllerRepresentable {
     let result:(String)->Void
@@ -297,7 +324,7 @@ struct ChatView: View {
         !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.busy && !importingPhotos && state.connected && !state.model.isEmpty
     }
     private var connection: String {
-        state.connected ? "Подключен" : "Нет соединения"
+        state.connected ? "Подключен" : (state.current?.relay_url != nil ? "Переподключение…" : "Нет соединения")
     }
     var body: some View {
         NavigationStack {
@@ -1145,7 +1172,11 @@ struct SettingsView:View {
     var body:some View{NavigationStack{List{
         Section("Компьютеры"){ForEach(state.endpoints){ep in Button{state.select(ep)}label:{Label(ep.address,systemImage:state.current==ep ? "checkmark.circle.fill":"desktopcomputer")}};Button("Добавить компьютер"){pair=true};Button("Отключить текущий",role:.destructive){state.disconnect()}}
         Section {
-            if let ep=state.current {
+            if let ep=state.current, let relay=ep.relay_url {
+                LabeledContent("Nova Relay",value:URL(string:relay)?.host ?? relay)
+                Label(state.connected ? "Подключено" : "Ожидание компьютера",systemImage:state.connected ? "checkmark.circle" : "arrow.clockwise")
+                if !state.connected && !state.connectionDetail.isEmpty {Text(state.connectionDetail).font(.caption).foregroundStyle(.secondary)}
+            } else if let ep=state.current {
                 LabeledContent("Локальная сеть",value:ep.address)
                 TextField("https://IP:47901",text:$remoteAddress)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)

@@ -16,9 +16,10 @@ def cli():
     p=argparse.ArgumentParser(prog="Nova AI Host")
     sub=p.add_subparsers(dest="cmd",required=True)
     i=sub.add_parser("init"); i.add_argument("--provider",default="http://127.0.0.1:47831/v1")
-    s=sub.add_parser("serve"); s.add_argument("--bind",default="127.0.0.1"); s.add_argument("--port",type=int,default=47900); s.add_argument("--cert"); s.add_argument("--key")
+    s=sub.add_parser("serve"); s.add_argument("--bind",default="127.0.0.1"); s.add_argument("--port",type=int,default=47900); s.add_argument("--cert"); s.add_argument("--key"); s.add_argument("--external-relay",action="store_true",help="Relay is managed by the parent GUI")
     a=sub.add_parser("project"); a.add_argument("id"); a.add_argument("path"); a.add_argument("--name"); a.add_argument("--mode",choices=["read_only","confirm","autonomous"],default="confirm"); a.add_argument("--profiles",help="Local JSON file: exact argv arrays with absolute executables")
     v=sub.add_parser("invite"); v.add_argument("--address",required=True); v.add_argument("--cert"); v.add_argument("--qr")
+    r2=sub.add_parser("relay-invite"); r2.add_argument("--qr"); r2.add_argument("--ttl",type=int,default=900)
     sub.add_parser("devices")
     r=sub.add_parser("revoke"); r.add_argument("id")
     sub.add_parser("probe")
@@ -46,6 +47,16 @@ def cli():
             import qrcode
             qrcode.make(json.dumps(obj,separators=(",",":"))).save(args.qr)
         return
+    if args.cmd=="relay-invite":
+        from relay.wss_host import load_settings,make_invite
+        settings=load_settings()
+        if not settings: raise SystemExit("Configure WSS Relay first")
+        invitation,link=make_invite(store,config["host_id"],settings["url"],args.ttl)
+        print(link)
+        if args.qr:
+            import qrcode
+            qrcode.make(link).save(args.qr)
+        return
     if args.cmd=="devices": print(json.dumps(store.query("SELECT id,name,created,revoked FROM devices"),ensure_ascii=False,indent=2)); return
     if args.cmd=="revoke": print(store.execute("UPDATE devices SET revoked=1 WHERE id=?",(args.id,))); return
     config["api_key"]=os.environ.get("NOVA_STRATA_KEY","")
@@ -66,9 +77,28 @@ def cli():
         rt=Runtime(store,config)
         server=Server((args.bind,args.port),rt,args.cert,args.key)
         print(f"Nova AI Host listening on {args.bind}:{args.port}",flush=True)
-        try: server.serve_forever()
+        tunnel=None
+        try:
+            if not args.external_relay:
+                try:
+                    from relay.wss_host import load_settings as load_wss,WSSHost,HostBridge
+                    wss=load_wss()
+                    if wss:
+                        bridge=HostBridge(store,config["host_id"],args.bind,args.port,args.cert)
+                        tunnel=WSSHost(wss,bridge,lambda line:print(line,flush=True)); tunnel.start()
+                    else:
+                        from relay.tunnel import Tunnel,load_settings
+                        relay=load_settings()
+                        if relay:
+                            if not (args.cert and args.key): raise ValueError("TLS certificate and key are required for relay")
+                            tunnel=Tunnel(relay,args.bind,args.port,lambda line:print(line,flush=True))
+                            tunnel.start()
+                except (ImportError,OSError,ValueError,KeyError) as exc:
+                    print("[Relay] "+str(exc),flush=True)
+            server.serve_forever()
         except KeyboardInterrupt: pass
         finally:
+            if tunnel: tunnel.stop()
             for jid in list(rt.cancels): rt.stop(jid)
             server.server_close(); handle.close()
 if __name__=="__main__": cli()

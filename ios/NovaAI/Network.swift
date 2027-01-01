@@ -7,6 +7,8 @@ struct Endpoint: Codable, Identifiable, Equatable {
     let address: String
     let fingerprint: String?
     var remote_address: String? = nil
+    var relay_url: String? = nil
+    var relay_device_id: String? = nil
     var id: String { host_id }
 }
 struct Invitation: Codable {
@@ -92,8 +94,11 @@ struct APIError: LocalizedError { let message: String; var errorDescription: Str
 enum Keychain {
     static func save(_ token: String, for id: String) throws {
         let q: [String:Any] = [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:"NovaAI",kSecAttrAccount as String:id]
-        SecItemDelete(q as CFDictionary)
-        var a = q; a[kSecValueData as String] = Data(token.utf8); a[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let attributes:[String:Any]=[kSecValueData as String:Data(token.utf8),kSecAttrAccessible as String:kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        let updated=SecItemUpdate(q as CFDictionary,attributes as CFDictionary)
+        if updated == errSecSuccess {return}
+        guard updated == errSecItemNotFound else {throw APIError(message:"Не удалось обновить ключ")}
+        var a=q; for (key,value) in attributes {a[key]=value}
         guard SecItemAdd(a as CFDictionary,nil) == errSecSuccess else { throw APIError(message:"Не удалось сохранить ключ") }
     }
     static func get(_ id: String) -> String? {
@@ -188,6 +193,8 @@ final class API: @unchecked Sendable {
     let endpoint: Endpoint; let token: String?
     private let routes: [Route]
     private let cache: NovaRouteCache
+    private let relay: NovaRelayClient?
+    var isRelay:Bool {relay != nil}
     static func validRemote(_ value: String) -> Bool {
         guard let u = URL(string: value), u.scheme == "https",
               let host = u.host, !host.isEmpty, u.user == nil, u.password == nil,
@@ -201,6 +208,13 @@ final class API: @unchecked Sendable {
     init(endpoint: Endpoint, token: String?, preferRemote: Bool = false) throws {
         self.endpoint = endpoint; self.token = token
         self.cache = NovaRouteCache(preferRemote: preferRemote)
+        if let url = endpoint.relay_url {
+            guard let token, let device = endpoint.relay_device_id else { throw APIError(message:"Требуется привязка Nova Relay") }
+            relay = try NovaRelayClient(url:url,host:endpoint.host_id,credential:device,kind:"device",token:token)
+            routes = []
+            return
+        }
+        relay = nil
         guard let identityHost = URL(string: endpoint.address)?.host else { throw APIError(message:"Некорректный адрес Host") }
         var addresses = [endpoint.address]
         if let remote = endpoint.remote_address, remote != endpoint.address {
@@ -270,11 +284,19 @@ final class API: @unchecked Sendable {
         throw APIError(message:failures.isEmpty ? "Компьютер недоступен" : failures.joined(separator:"\n"))
     }
     private func load<T:Decodable>(_ path: String, body: [String:Any]?, index: Int) async throws -> T {
-        let (data,response)=try await routes[index].session.data(for:request(path,body:body,index:index))
-        guard let r=response as? HTTPURLResponse, (200..<300).contains(r.statusCode) else { throw APIError(message:"Ошибка Host: \((response as? HTTPURLResponse)?.statusCode ?? 0)") }
-        return try JSONDecoder().decode(T.self,from:data)
+        let route = routes[index]
+        route.delegate.clearFailure()
+        do {
+            let (data,response)=try await route.session.data(for:request(path,body:body,index:index))
+            guard let r=response as? HTTPURLResponse, (200..<300).contains(r.statusCode) else { throw APIError(message:"Ошибка Host: \((response as? HTTPURLResponse)?.statusCode ?? 0)") }
+            return try JSONDecoder().decode(T.self,from:data)
+        } catch {
+            if let reason = route.delegate.failure(), routes.count == 1 { throw APIError(message:reason) }
+            throw error
+        }
     }
     func get<T:Decodable>(_ path: String, body: [String:Any]? = nil) async throws -> T {
+        if let relay { return try await relay.get(path,body:body) }
         let index = try await choose()
         do { return try await load(path,body:body,index:index) }
         catch {
@@ -287,6 +309,11 @@ final class API: @unchecked Sendable {
         }
     }
     func stream(_ job: String, after: Int, receive: @escaping @MainActor (AgentEvent)->Void) async throws {
+        if let relay {
+            let events:[AgentEvent] = try await relay.get("/v1/jobs/"+job+"/events?after="+String(after))
+            for event in events { try Task.checkCancellation(); await receive(event) }
+            return
+        }
         let index = try await choose()
         do {
             var streamRequest=try request("/v1/jobs/"+job+"/stream?after="+String(after),index:index)
@@ -302,5 +329,93 @@ final class API: @unchecked Sendable {
             await cache.invalidate(index)
             throw error
         }
+    }
+}
+
+struct RelayInvitation: Codable, Identifiable {
+    let version:Int; let host_id:String; let relay_url:String; let credential_id:String; let invitation:String; let expires:Double
+    var id:String { credential_id }
+    static func parse(_ raw:String) throws -> RelayInvitation {
+        let text=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+        let data:Data
+        let components=URLComponents(string:text)
+        let encoded:String?
+        if components?.scheme?.lowercased()=="novaai", components?.host?.lowercased()=="pair" {
+            encoded=components?.queryItems?.first(where:{$0.name=="data"})?.value
+        } else if components?.scheme?.lowercased()=="https",components?.path=="/pair" { encoded=components?.fragment }
+        else { encoded=nil }
+        if let encoded {
+            var base=encoded.replacingOccurrences(of:"-",with:"+").replacingOccurrences(of:"_",with:"/")
+            base += String(repeating:"=",count:(4-base.count%4)%4)
+            guard let decoded=Data(base64Encoded:base) else { throw APIError(message:"Некорректная ссылка сопряжения") }
+            data=decoded
+        } else { data=Data(text.utf8) }
+        let invite=try JSONDecoder().decode(RelayInvitation.self,from:data)
+        guard invite.version==2, NovaRelayClient.validID(invite.host_id), NovaRelayClient.validID(invite.credential_id), NovaRelayClient.validURL(invite.relay_url), invite.invitation.utf8.count>=40 else { throw APIError(message:"Некорректное приглашение Nova Relay") }
+        if components?.scheme?.lowercased()=="https", components?.host?.lowercased() != URLComponents(string:invite.relay_url)?.host?.lowercased() {throw APIError(message:"Домен ссылки не соответствует Relay")}
+        guard invite.expires>Date().timeIntervalSince1970 else { throw APIError(message:"Ссылка истекла. Создайте новое приглашение на компьютере.") }
+        return invite
+    }
+}
+
+// The VPS sees routing identifiers and encrypted envelopes only. The key is
+// derived locally from the one-time invitation or paired device token.
+final class NovaRelayClient: @unchecked Sendable {
+    let url:URL; let host:String; let credential:String; let kind:String; let token:String
+    private let encryptionKey:SymmetricKey
+    private let session:URLSession
+    private struct Reply: Decodable { let status:Int; let data:Data }
+    static func validID(_ value:String)->Bool { UUID(uuidString:value)?.uuidString.lowercased()==value }
+    static func validURL(_ value:String)->Bool {
+        guard let u=URLComponents(string:value),u.scheme=="wss",let host=u.host,!host.isEmpty,u.user==nil,u.password==nil,u.query==nil,u.fragment==nil,u.path=="/v2/ws",u.port==nil || u.port==443 else {return false}
+        return true
+    }
+    static func key(_ token:String)->SymmetricKey {
+        let digest=Data(SHA256.hash(data:Data(token.utf8)))
+        return SymmetricKey(data:Data(SHA256.hash(data:Data("nova-relay-v2\0".utf8)+digest)))
+    }
+    static func aad(_ metadata:[String:String], _ direction:String)->Data {
+        Data((["nova-relay-v2"]+["host","credential","id","kind"].map { metadata[$0] ?? "" }+[direction]).joined(separator:"|").utf8)
+    }
+    init(url:String,host:String,credential:String,kind:String,token:String) throws {
+        guard Self.validURL(url),let u=URL(string:url),Self.validID(host),Self.validID(credential),["pair","device"].contains(kind),token.utf8.count>=40 else {throw APIError(message:"Некорректная настройка Nova Relay")}
+        self.url=u; self.host=host; self.credential=credential; self.kind=kind; self.token=token; encryptionKey=Self.key(token)
+        let config=URLSessionConfiguration.ephemeral; config.timeoutIntervalForRequest=40; config.timeoutIntervalForResource=45
+        session=URLSession(configuration:config)
+    }
+    deinit { session.invalidateAndCancel() }
+    func get<T:Decodable>(_ path:String, body:[String:Any]?=nil) async throws -> T {
+        let id=UUID().uuidString.lowercased()
+        var packet=["host":host,"credential":credential,"id":id,"kind":kind]
+        let payload:[String:Any]=["token":token,"path":path,"method":body==nil ? "GET":"POST","body":body.map { $0 as Any } ?? NSNull(),"time":Date().timeIntervalSince1970]
+        let plain=try JSONSerialization.data(withJSONObject:payload)
+        let sealed=try AES.GCM.seal(plain,using:encryptionKey,authenticating:Self.aad(packet,"request"))
+        guard let box=sealed.combined else {throw APIError(message:"Не удалось зашифровать запрос")}
+        packet["box"]=box.base64EncodedString()
+        let data=try JSONSerialization.data(withJSONObject:["type":"request","packet":packet])
+        let socket=session.webSocketTask(with:url)
+        socket.maximumMessageSize=16_004_096
+        socket.resume()
+        let timeout=Task { try await Task.sleep(nanoseconds:40_000_000_000); socket.cancel(with:.goingAway,reason:nil) }
+        defer {timeout.cancel();socket.cancel(with:.normalClosure,reason:nil)}
+        return try await withTaskCancellationHandler(operation:{
+            try await socket.send(.string(String(decoding:data,as:UTF8.self)))
+            let raw:Data
+            switch try await socket.receive() {
+            case .data(let b): raw=b
+            case .string(let s): raw=Data(s.utf8)
+            @unknown default: throw APIError(message:"Некорректный ответ Relay")
+            }
+            guard let response=try JSONSerialization.jsonObject(with:raw) as? [String:Any] else {throw APIError(message:"Некорректный ответ Relay")}
+            if let error=response["error"] as? String {
+                let message:[String:String]=["host_offline":"Компьютер не в сети. Nova AI переподключится автоматически.","host_timeout":"Компьютер не ответил. Проверьте Nova AI Host.","relay_busy":"Relay занят, повторите позже.","host_rejected":"Компьютер отклонил запрос. Проверьте срок действия ссылки или привязку."]
+                throw APIError(message:message[error] ?? "Ошибка Nova Relay: "+error)
+            }
+            guard let reply=response["packet"] as? [String:String], ["host","credential","id","kind"].allSatisfy({reply[$0]==packet[$0]}),let encoded=reply["box"],let encrypted=Data(base64Encoded:encoded) else {throw APIError(message:"Ответ Relay не соответствует запросу")}
+            let opened=try AES.GCM.open(AES.GCM.SealedBox(combined:encrypted),using:encryptionKey,authenticating:Self.aad(reply,"response"))
+            let result=try JSONDecoder().decode(Reply.self,from:opened)
+            guard (200..<300).contains(result.status) else {throw APIError(message:"Ошибка Host (\(result.status))")}
+            return try JSONDecoder().decode(T.self,from:result.data)
+        },onCancel:{socket.cancel(with:.goingAway,reason:nil)})
     }
 }

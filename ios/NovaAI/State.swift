@@ -7,6 +7,7 @@ import Network
     @Published var endpoints:[Endpoint] = []
     @Published var current:Endpoint?
     @Published var connected=false
+    @Published private(set) var connectionDetail=""
     @Published var strata=false
     @Published var models:[ModelInfo]=[]
     @Published var model=""
@@ -34,6 +35,7 @@ import Network
     @Published var availablePlugins:[NovaPlugin]=[]
     @Published var selectedPlugin:NovaPlugin?
     @Published var busy=false
+    @Published var pairingError=""
     private var api:API?
     private var watcher:Task<Void,Never>?
     private let networkMonitor = NWPathMonitor()
@@ -65,23 +67,42 @@ import Network
         guard let token=Keychain.get(endpoint.host_id) else { error="Компьютер не сопряжён"; return }
         do { api=try API(endpoint:endpoint,token:token,preferRemote:preferRemote); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
     }
-    func pair(_ invite:Invitation) async {
-        guard invite.expires>Date().timeIntervalSince1970 else { error="Приглашение истекло"; return }
-        await pair(address:invite.address,invitation:invite.invitation,expected:invite.host_id,fingerprint:invite.fingerprint)
+    @discardableResult func pair(_ invite:Invitation) async -> Bool {
+        guard invite.expires>Date().timeIntervalSince1970 else { pairingError="Приглашение истекло"; return false }
+        return await pair(address:invite.address,invitation:invite.invitation,expected:invite.host_id,fingerprint:invite.fingerprint)
     }
-    func pair(address:String,invitation:String,expected:String?=nil,fingerprint:String?=nil) async {
-        busy=true;defer {busy=false}
+    @discardableResult func pair(address:String,invitation:String,expected:String?=nil,fingerprint:String?=nil) async -> Bool {
+        guard !busy else {return false}
+        pairingError=""; error=""; busy=true;defer {busy=false}
         do {
             let provisional=Endpoint(host_id:expected ?? "",address:address,fingerprint:fingerprint)
             let client=try API(endpoint:provisional,token:nil)
             let response:PairResponse=try await client.get("/v1/pair",body:["invitation":invitation,"name":UIDevice.current.name])
             guard expected==nil || expected==response.host_id else { throw APIError(message:"Идентификатор компьютера не совпадает") }
-            let ep=Endpoint(host_id:response.host_id,address:address,fingerprint:fingerprint)
-            try Keychain.save(response.token,for:ep.host_id)
-            endpoints.removeAll {$0.id==ep.id}; endpoints.insert(ep,at:0)
-            UserDefaults.standard.set(try JSONEncoder().encode(endpoints),forKey:"hosts")
-            select(ep)
-        } catch { self.error=error.localizedDescription }
+            var ep=Endpoint(host_id:response.host_id,address:address,fingerprint:fingerprint)
+            if let old=endpoints.first(where:{$0.id==ep.id}),old.remote_address != address {ep.remote_address=old.remote_address}
+            try savePair(ep,response.token)
+            return true
+        } catch { pairingError=error.localizedDescription;return false }
+    }
+    @discardableResult func pairRelay(_ invite:RelayInvitation) async -> Bool {
+        guard !busy else {return false}
+        pairingError=""; error=""; busy=true;defer {busy=false}
+        do {
+            guard invite.expires>Date().timeIntervalSince1970 else {throw APIError(message:"Ссылка истекла")}
+            let relay=try NovaRelayClient(url:invite.relay_url,host:invite.host_id,credential:invite.credential_id,kind:"pair",token:invite.invitation)
+            let response:PairResponse=try await relay.get("/v1/pair",body:["name":UIDevice.current.name])
+            guard response.host_id==invite.host_id,NovaRelayClient.validID(response.device_id) else {throw APIError(message:"Идентификатор компьютера не совпадает")}
+            let ep=Endpoint(host_id:response.host_id,address:invite.relay_url,fingerprint:nil,relay_url:invite.relay_url,relay_device_id:response.device_id)
+            try savePair(ep,response.token)
+            return true
+        } catch {pairingError=error.localizedDescription;return false}
+    }
+    private func savePair(_ ep:Endpoint,_ token:String) throws {
+        try Keychain.save(token,for:ep.host_id)
+        endpoints.removeAll {$0.id==ep.id}; endpoints.insert(ep,at:0)
+        UserDefaults.standard.set(try JSONEncoder().encode(endpoints),forKey:"hosts")
+        select(ep)
     }
     func disconnect() {
         watcher?.cancel(); reconnectTask?.cancel(); reconnectTask=nil; api=nil; connected=false
@@ -89,7 +110,7 @@ import Network
         current=nil; activeChat=nil; messages=[];events=[];liveContent="";chats=[];jobs=[];selectedPlugin=nil;availablePlugins=[];attachments=[]
     }
     func configureRemote(_ address: String) {
-        guard let ep=current, let token=Keychain.get(ep.id) else { return }
+        guard let ep=current, ep.relay_url==nil, let token=Keychain.get(ep.id) else { return }
         guard activeJob == nil || activeJob?.terminal == true else {
             error="Дождись завершения текущего ответа"; return
         }
@@ -153,7 +174,7 @@ import Network
             guard status.host_id == current?.id else { throw APIError(message:"Неверный Host") }
             // Persist the authenticated relay address before loading other data,
             // so losing Wi-Fi during first sync cannot lose remote configuration.
-            if let remote = status.remote_address, API.validRemote(remote), API.validPin(current?.fingerprint),
+            if current?.relay_url == nil, let remote = status.remote_address, API.validRemote(remote), API.validPin(current?.fingerprint),
                current?.remote_address != remote, (activeJob == nil || activeJob?.terminal == true) {
                 configureRemote(remote)
                 if self.api !== api { refreshAgain = true; return }
@@ -163,7 +184,7 @@ import Network
             let newProjects:[Project] = try await api.get("/v1/projects")
             let newApprovals:[Approval] = try await api.get("/v1/approvals")
             guard self.api === api, !Task.isCancelled else { return }
-            connected = true; strata = status.strata; models = status.models
+            connected = true; connectionDetail=""; strata = status.strata; models = status.models
             reconnectTask?.cancel(); reconnectTask = nil; reconnectDelay = 3
             if let connectionError, error == connectionError { error = "" }
             connectionError = nil
@@ -175,7 +196,8 @@ import Network
         } catch {
             guard self.api === api, !Task.isCancelled else { return }
             connected = false
-            if reportErrors { connectionError = error.localizedDescription; self.error = error.localizedDescription }
+            connectionDetail=error.localizedDescription
+            if reportErrors && !api.isRelay { connectionError = error.localizedDescription; self.error = error.localizedDescription }
             retryConnection()
         }
     }
@@ -249,7 +271,7 @@ import Network
                     }
                     self.activeJob=updated
                     self.approvals=try await api.get("/v1/approvals")
-                    delay=0.5
+                    delay=api.isRelay ? 1 : 0.5
                 } catch {
                     if Task.isCancelled{return}
                     self.connected=false;delay=min(10,delay*2)
@@ -265,7 +287,7 @@ import Network
     func monitor() async {guard let api else{return};do {metrics=try await api.get("/v1/metrics");if let v=metrics?.gpu.first?.utilization {gpuHistory.append(v);if gpuHistory.count>60 {gpuHistory.removeFirst()}}}catch{self.error=error.localizedDescription}}
     func registerPush() async {guard let api,let token=UserDefaults.standard.string(forKey:"apnsToken") else{return};do{let _:JSONValue=try await api.get("/v1/push",body:["token":token])}catch{self.error=error.localizedDescription}}
     func openPushJob() async {guard let api,let id=UserDefaults.standard.string(forKey:"pushJob") else{return};do{let job:Job=try await api.get("/v1/jobs/"+id);activeChat=job.chat;watch(job);UserDefaults.standard.removeObject(forKey:"pushJob")}catch{self.error=error.localizedDescription}}
-    func settings() async {guard let api else{return};do {devices=try await api.get("/v1/devices");skills=try await api.get("/v1/skills")}catch{self.error=error.localizedDescription}}
+    func settings() async {guard let api, connected || !api.isRelay else{return};do {devices=try await api.get("/v1/devices");skills=try await api.get("/v1/skills")}catch{self.error=error.localizedDescription}}
     func revoke(_ id:String) async {guard let api else{return};do {let _:JSONValue=try await api.get("/v1/devices/"+id+"/revoke",body:[:]);await settings()}catch{self.error=error.localizedDescription}}
     func addImage(_ image:UIImage, name:String) {
         guard attachments.count<4 else { error="Можно прикрепить не более четырёх файлов";return }

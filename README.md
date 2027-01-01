@@ -88,3 +88,7 @@ python -m unittest discover -s tests -v
 
 ### Подписанная сборка CI
 Ручной workflow ios-release.yml использует APPLE_TEAM_ID, IOS_BUNDLE_ID, IOS_P12_BASE64, IOS_P12_PASSWORD, IOS_PROFILE_BASE64; при отправке в TestFlight также ASC_KEY_BASE64, ASC_KEY_ID, ASC_ISSUER_ID. Укажите Bundle ID и provisioning profile с Push Notifications. Workflow не запускался; проверяйте наличие SDK 27 и корректность подписи.
+
+## Nova Relay v2 · WSS 443
+
+Новый режим удалённого доступа с шифрованием содержимого AES-GCM, автоматическим восстановлением WSS и одноразовыми ссылками: [настройка VPS, Windows и iPhone](relay/WSS.md). Старый LAN/SSH режим остаётся доступен.
