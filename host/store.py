@@ -34,6 +34,17 @@ class Store:
         with self.db() as db: return [dict(r) for r in db.execute(sql,args)]
     def execute(self,sql,args=()):
         with self.db() as db: return db.execute(sql,args).rowcount
+    def delete_chat(self,chat):
+        # Serialize with create_job so a chat cannot be deleted while a job starts.
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT id FROM jobs WHERE chat=? AND status IN ('queued','running','waiting')",(chat,)).fetchone():
+                raise ValueError("Stop the active job before deleting the chat")
+            db.execute("DELETE FROM approvals WHERE job IN (SELECT id FROM jobs WHERE chat=?)",(chat,))
+            db.execute("DELETE FROM events WHERE job IN (SELECT id FROM jobs WHERE chat=?)",(chat,))
+            db.execute("DELETE FROM jobs WHERE chat=?",(chat,))
+            db.execute("DELETE FROM messages WHERE chat=?",(chat,))
+            return bool(db.execute("DELETE FROM chats WHERE id=?",(chat,)).rowcount)
     def invite(self,ttl=300):
         token=secrets.token_urlsafe(32)
         self.execute("INSERT INTO invites VALUES (?,?)",(digest(token),now()+ttl))
@@ -65,7 +76,7 @@ class Store:
             db.execute("INSERT INTO messages(chat,role,content,created) VALUES(?,?,?,?)",(chat,"user",req["prompt"],t))
             return dict(db.execute("SELECT * FROM jobs WHERE id=?",(job,)).fetchone()),True
     def event(self,job,kind,payload):
-        self.execute("INSERT INTO events(job,kind,payload,created) VALUES(?,?,?,?)",(job,kind,pack(payload),now()))
+        self.execute("INSERT INTO events(job,kind,payload,created) SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM jobs WHERE id=?)",(job,kind,pack(payload),now(),job))
     def events(self,job,after=0,limit=200):
         rows=self.query("SELECT seq,job,kind,payload,created FROM events WHERE job=? AND seq>? ORDER BY seq LIMIT ?",(job,after,limit))
         for row in rows: row["payload"]=json.loads(row["payload"])

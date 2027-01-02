@@ -83,7 +83,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path=="/v1/projects": return self.reply(200,[{"id":k,"name":v["name"],"path":v["path"],"mode":v.get("mode","read_only")} for k,v in rt.config.get("projects",{}).items()])
                 if path=="/v1/skills": return self.reply(200,sorted(rt.skills))
                 if path=="/v1/devices": return self.reply(200,s.query("SELECT id,name,created,revoked FROM devices"))
-                if path=="/v1/chats": return self.reply(200,s.query("SELECT * FROM chats ORDER BY pinned DESC,updated DESC LIMIT 200"))
+                if path=="/v1/chats": return self.reply(200,s.query("SELECT * FROM chats ORDER BY pinned DESC,updated DESC"))
                 if path=="/v1/jobs": return self.reply(200,s.query("SELECT id,chat,project,mode,model,prompt,status,created,updated,result FROM jobs ORDER BY created DESC LIMIT 200"))
                 if path=="/v1/approvals":
                     rows=s.query("SELECT * FROM approvals WHERE status='pending'")
@@ -132,6 +132,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200,{"ok":bool(n)})
                 if len(parts)==5 and parts[2]=="devices" and parts[4]=="revoke":
                     return self.reply(200,{"ok":bool(s.execute("UPDATE devices SET revoked=1 WHERE id=?",(parts[3],)))})
+                if len(parts)==5 and parts[2]=="chats" and parts[4]=="delete":
+                    return self.reply(200,{"ok":s.delete_chat(parts[3])})
                 if len(parts)==5 and parts[2]=="chats" and parts[4]=="update":
                     fields={k:v for k,v in b.items() if k in ("title","archived","pinned")}
                     if not fields or any((k=="title" and (not isinstance(v,str) or len(v)>120)) or (k!="title" and type(v) is not bool) for k,v in fields.items()): raise ValueError("Invalid fields")

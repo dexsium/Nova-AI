@@ -6,7 +6,7 @@ HTTPS required on non-loopback listeners; bearer credential for every API except
 - GET /v1/jobs/{id}; POST /v1/jobs/{id}/cancel
 - GET /v1/jobs/{id}/events?after=SEQ (max 200); /stream?after=SEQ (SSE, closes after 25 s so reconnect)
 - POST /v1/approvals/{id}/resolve {approved:boolean}
-- GET /v1/chats/{id}/messages; POST /v1/chats/{id}/update
+- GET /v1/chats/{id}/messages; POST /v1/chats/{id}/update; POST /v1/chats/{id}/delete (requires no active job; removes chat, messages and related job history)
 - GET /v1/projects/{id}/files?path=relative, /file?path=relative
 - POST /v1/devices/{id}/revoke; POST /v1/push {token}
 All job life cycles are independent of the HTTP connection. Terminal states: completed, needs_review, failed, cancelled, interrupted, length.

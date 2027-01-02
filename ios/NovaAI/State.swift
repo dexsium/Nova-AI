@@ -258,6 +258,27 @@ struct NovaTypingBuffer {
         guard let api else{return}
         do{let _:JSONValue=try await api.get("/v1/chats/"+id+"/update",body:fields);await refresh()}catch{self.error=error.localizedDescription}
     }
+    func deleteChat(_ id: String) async {
+        guard let api else { error = "Нет соединения с сервером"; return }
+        guard activeChat != id || outgoingBody == nil else {
+            error = "Сначала повтори отправку или убери неотправленное сообщение."
+            return
+        }
+        do {
+            let _: JSONValue = try await api.get("/v1/chats/" + id + "/delete", body: [:])
+            guard self.api === api else { return }
+            if activeChat == id { newChat() }
+            chats.removeAll { $0.id == id }
+            jobs.removeAll { $0.chat == id }
+            for url in [messageCache(id), imageCache(id)].compactMap({ $0 }) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            if let url = cacheURL, let data = try? JSONEncoder().encode(chats) {
+                try? data.write(to: url, options: [.atomic, .completeFileProtection])
+            }
+            await refresh()
+        } catch { self.error = error.localizedDescription }
+    }
     func newChat() {guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return};watcher?.cancel();resetTyping();activeChat=nil;activeJob=nil;messages=[];events=[];liveContent="";project=nil;selectedPlugin=nil;attachments=[]}
     func open(_ chat:Chat) async {
         guard outgoingBody == nil else{error="Сначала повтори отправку или убери неотправленное сообщение.";return}
