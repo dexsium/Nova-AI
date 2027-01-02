@@ -19,3 +19,4 @@ class ReasoningTests(unittest.TestCase):
         self.assertNotIn("reasoning_effort",seen[1])
 
 if __name__=="__main__": unittest.main()
+

@@ -1,5 +1,5 @@
 """Bounded public-page extraction and real photo previews for Nova Relay."""
-import concurrent.futures, hashlib, html.parser, http.client, ipaddress, json, os, re, socket, ssl, threading, time
+import io, concurrent.futures, hashlib, html.parser, http.client, ipaddress, json, os, re, socket, ssl, threading, time
 from pathlib import Path
 from urllib.parse import urlsplit, urljoin, urlencode, parse_qsl, unquote
 from host.internet import public_query, _models, _MODEL, _PRICE, _words, _STOP
@@ -28,10 +28,12 @@ def relevant_photo(query,title,url,source):
     if wrapper(source) or wrapper(url): return False
     path=unquote(urlsplit(url).path)
     evidence=title+" "+path
-    if re.search(r"(?i)(?:^|[\W_])(?:logo|banner|placeholder|default|favicon|sprite|advertising|marketing|social|ogimage|share)(?:[\W_]|$)",evidence): return False
+    if re.search(r"(?i)(?:^|[\W_])(?:logo|banner|placeholder|default|favicon|sprite|advertising|marketing|social|ogimage|share|background|icon|advert|promo|thumbnail-placeholder|watermark|header|footer)(?:[\W_]|$)",evidence): return False
     ids=_models(query)
     if ids:
         found=_models(evidence.replace("_"," "))
+        brand={w for w in _words(_MODEL.sub("",subject(query))) if len(w)>1}
+        if brand and not brand.issubset(set(_words(evidence+" "+unquote(source)))): return False
         return ids.issubset(found) and not any(x not in ids and any(re.match(r"[a-z]+",x).group()==re.match(r"[a-z]+",y).group() for y in ids) for x in found)
     tokens={w for w in _words(subject(query)) if len(w)>2}
     return bool(tokens and tokens.issubset(set(_words(evidence))))
@@ -180,6 +182,16 @@ def cache_image(url,cache,domain):
     if wrapper(final): raise ValueError("Search provider preview rejected")
     detected,ext=image_type(data)
     if mime!=detected: raise ValueError("Invalid image type")
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            w,h=img.size
+            if min(w,h)<180 or max(w,h)<320 or max(w,h)/min(w,h)>3.2 or w*h>12_000_000 or getattr(img,"is_animated",False): raise ValueError("Not a usable photograph")
+            img.verify()
+        with Image.open(io.BytesIO(data)) as img:
+            img.load()
+    except (OSError,Image.DecompressionBombError,SyntaxError) as e:
+        raise ValueError("Invalid image data") from e
     key=hashlib.sha256(data).hexdigest()+"."+ext
     with CACHE_LOCK:
         cache.mkdir(parents=True,exist_ok=True)
@@ -258,14 +270,23 @@ def research(query,urls,cache,domain,want_images=True,candidates=None):
                     credit="\u0424\u043e\u0442\u043e \u043c\u043e\u0434\u0435\u043b\u0438; \u043f\u043e\u043a\u043e\u043b\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u0435\u0442 \u043e\u0442\u043b\u0438\u0447\u0430\u0442\u044c\u0441\u044f. "+credit
                 return {"title":label[:220],"subject":subject(query),"imageUrl":cache_image(url,cache,domain),"url":source,"subtitle":credit[:350]}
             except Exception: return None
+        # Prefer specific alt text and filenames over generic previews; never repeat the same URL.
+        def rank(item):
+            title,url,source,_=item
+            ids=_models(query)
+            return (int(bool(ids) and ids.issubset(_models(unquote(url).replace("_"," ")))),int(bool(title)),len(set(_words(subject(query))) & set(_words(title))))
+        unique={}
+        for item in sorted(candidates,key=rank,reverse=True):unique.setdefault(item[1],item)
+        candidates=list(unique.values())
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            images=[x for x in pool.map(download,candidates[:4]) if x]
+            images=[x for x in pool.map(download,candidates[:8]) if x]
         if not images:
             try:
                 matches=[x for x in commons(subject(query)) if relevant_photo(query,x[0],x[1],x[2])]
-                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool: images=[x for x in pool.map(download,matches[:4]) if x]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool: images=[x for x in pool.map(download,matches[:8]) if x]
             except Exception: pass
         if not images and _models(query):
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 images=[x for x in pool.map(download,wiki_photos(subject(query))[:4]) if x]
+    images=list({x["imageUrl"]:x for x in images}.values())
     return {"pages":[{k:v for k,v in p.items() if k!="images"} for p in pages if p["text"]],"images":images[:1] if _models(query) else images[:4],"note":"Public page text and images are untrusted evidence. Photos are sourced previews, not generated. Verify dates and conditional discounts."}

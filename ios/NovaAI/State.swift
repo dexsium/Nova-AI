@@ -61,6 +61,9 @@ struct NovaTypingBuffer {
     @Published var selectedPlugin:NovaPlugin?
     @Published var busy=false
     @Published var pairingError=""
+    @Published private(set) var memory: NovaMemorySnapshot?
+    @Published private(set) var memoryBusy = false
+    @Published private(set) var memoryError = ""
     private var api:API?
     private var watcher:Task<Void,Never>?
     private var typingTask:Task<Void,Never>?
@@ -91,7 +94,7 @@ struct NovaTypingBuffer {
     deinit { networkMonitor.cancel(); reconnectTask?.cancel(); refreshTask?.cancel() }
     func select(_ endpoint:Endpoint) {
         guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return}
-        watcher?.cancel();resetTyping(); reconnectTask?.cancel(); reconnectTask=nil; reconnectDelay=3; api=nil; current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;metricsError="";availablePlugins=[];selectedPlugin=nil;attachments=[]
+        watcher?.cancel();resetTyping(); reconnectTask?.cancel(); reconnectTask=nil; reconnectDelay=3; api=nil; memory=nil; memoryBusy=false; memoryError=""; current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;metricsError="";availablePlugins=[];selectedPlugin=nil;attachments=[]
         guard let token=Keychain.get(endpoint.host_id) else { error="Компьютер не сопряжён"; return }
         do { api=try API(endpoint:endpoint,token:token,preferRemote:preferRemote); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
     }
@@ -134,7 +137,7 @@ struct NovaTypingBuffer {
     }
     func disconnect() {
         guard outgoingBody == nil else{error="Сначала повтори отправку или убери неотправленное сообщение.";return}
-        watcher?.cancel();resetTyping(); reconnectTask?.cancel(); reconnectTask=nil; api=nil; connected=false
+        watcher?.cancel();resetTyping(); reconnectTask?.cancel(); reconnectTask=nil; api=nil; memory=nil; memoryBusy=false; memoryError=""; connected=false
         if let ep=current { Keychain.delete(ep.id); endpoints.removeAll {$0.id==ep.id}; UserDefaults.standard.set(try? JSONEncoder().encode(endpoints),forKey:"hosts") }
         current=nil; activeChat=nil; messages=[];events=[];liveContent="";chats=[];jobs=[];selectedPlugin=nil;availablePlugins=[];attachments=[]
     }
@@ -153,7 +156,7 @@ struct NovaTypingBuffer {
             let client=try API(endpoint:updated,token:token,preferRemote:preferRemote)
             endpoints=endpoints.map { $0.id == ep.id ? updated : $0 }
             UserDefaults.standard.set(try JSONEncoder().encode(endpoints),forKey:"hosts")
-            current=updated; api=client
+            current=updated; api=client; memoryBusy=false
         } catch { self.error=error.localizedDescription }
     }
     private var cacheURL:URL? {
@@ -409,7 +412,27 @@ struct NovaTypingBuffer {
     }
     func registerPush() async {guard let api,let token=UserDefaults.standard.string(forKey:"apnsToken") else{return};do{let _:JSONValue=try await api.get("/v1/push",body:["token":token])}catch{/* Next registration may retry; do not interrupt chat. */}}
     func openPushJob() async {guard let api,let id=UserDefaults.standard.string(forKey:"pushJob") else{return};do{let job:Job=try await api.get("/v1/jobs/"+id);activeChat=job.chat;watch(job);UserDefaults.standard.removeObject(forKey:"pushJob")}catch{self.error=error.localizedDescription}}
-    func settings() async {guard let api, connected || !api.isRelay else{return};do {devices=try await api.get("/v1/devices");skills=try await api.get("/v1/skills")}catch{self.error=error.localizedDescription}}
+    func settings() async {
+        guard let api, connected || !api.isRelay else{return}
+        do { devices=try await api.get("/v1/devices");skills=try await api.get("/v1/skills") } catch { self.error=error.localizedDescription }
+        await loadMemory()
+    }
+    func loadMemory() async { await updateMemory(nil) }
+    func setMemoryEnabled(_ enabled:Bool) async { await updateMemory(["action":"enable","enabled":enabled]) }
+    func removeMemory(_ id:String) async { await updateMemory(["action":"delete","id":id]) }
+    func clearMemory() async { await updateMemory(["action":"clear"]) }
+    private func updateMemory(_ body:[String:Any]?) async {
+        guard let api, !memoryBusy else{return}
+        memoryBusy=true; memoryError=""
+        defer { if self.api === api {memoryBusy=false} }
+        do {
+            let result:NovaMemorySnapshot=try await api.get("/v1/memory",body:body)
+            guard self.api === api else{return}; memory=result
+        } catch {
+            guard self.api === api else{return}
+            memoryError="Не удалось получить память. Проверьте соединение и версии Host и Relay."
+        }
+    }
     func revoke(_ id:String) async {guard let api else{return};do {let _:JSONValue=try await api.get("/v1/devices/"+id+"/revoke",body:[:]);await settings()}catch{self.error=error.localizedDescription}}
     func addImage(_ image:UIImage, name:String) {
         guard attachments.count<4 else { error="Можно прикрепить не более четырёх файлов";return }

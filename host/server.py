@@ -77,7 +77,8 @@ class Handler(BaseHTTPRequestHandler):
                 if path=="/v1/status":
                     try: models=rt.provider.models(); strata=True
                     except Exception: models=[]; strata=False
-                    return self.reply(200,{"host_id":rt.config["host_id"],"strata":strata,"models":models,"active_jobs":len(rt.cancels),"remote_address":self.server.remote_address,"internet_tools":["web_search","get_weather"] if rt.config.get("internet_enabled",True) is True else [],"capabilities":{"chat":True,"agent":True,"model_control":False}})
+                    return self.reply(200,{"host_id":rt.config["host_id"],"strata":strata,"models":models,"active_jobs":len(rt.cancels),"remote_address":self.server.remote_address,"internet_tools":["web_search","get_weather","deep_research"] if rt.config.get("internet_enabled",True) is True else [],"capabilities":{"chat":True,"agent":True,"model_control":False}})
+                if path=="/v1/memory": return self.reply(200,rt.memory.request(device["id"],"get"))
                 if path=="/v1/models": return self.reply(200,{"data":rt.provider.models()})
                 if path=="/v1/metrics": return self.reply(200,metrics())
                 if path=="/v1/projects": return self.reply(200,[{"id":k,"name":v["name"],"path":v["path"],"mode":v.get("mode","read_only")} for k,v in rt.config.get("projects",{}).items()])
@@ -121,8 +122,14 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(value,str) or not re.fullmatch("[0-9a-fA-F]{32,256}",value): raise ValueError("Invalid APNs token")
                     s.execute("INSERT OR REPLACE INTO push_tokens VALUES (?,?)",(device["id"],value))
                     return self.reply(200,{"ok":True})
+                if path=="/v1/memory":
+                    action=b.get("action")
+                    if action=="enable" and type(b.get("enabled")) is bool: return self.reply(200,rt.memory.request(device["id"],action,enabled=b["enabled"]))
+                    if action=="delete" and isinstance(b.get("id"),str): return self.reply(200,rt.memory.request(device["id"],action,id=b["id"]))
+                    if action=="clear": return self.reply(200,rt.memory.request(device["id"],action))
+                    raise ValueError("Invalid memory action")
                 if path=="/v1/jobs":
-                    job=rt.submit(b)
+                    job=rt.submit(b,device["id"])
                     return self.reply(202,{k:v for k,v in job.items() if k!="options"})
                 parts=path.split("/")
                 if len(parts)==5 and parts[2]=="jobs" and parts[4]=="cancel": return self.reply(200,{"ok":rt.stop(parts[3])})

@@ -318,7 +318,7 @@ class InternetTests(unittest.TestCase):
     def test_chat_tool_roundtrip(self):
         class Fake:
             def complete(self,messages,model,tools,cancel,emit,opts):
-                assert {x["function"]["name"] for x in tools}==internet.NAMES
+                assert {x["function"]["name"] for x in tools}==internet.NAMES | {"execute_python","deep_research"}
                 if messages[-1]["role"]=="tool":
                     assert json.loads(messages[-1]["content"])["result"]["source"]=="Open-Meteo"
                     return {"role":"assistant","content":"Weather result"}, "stop", {}

@@ -9,6 +9,9 @@ relay.example.com {
     handle /v2/ws {
         reverse_proxy 127.0.0.1:8790
     }
+    handle /api/nova/* {
+        reverse_proxy 127.0.0.1:8791
+    }
     handle /pair {
         root * /opt/nova-ai/relay/web
         rewrite * /pair.html

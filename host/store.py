@@ -20,6 +20,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,request_id TEXT UNIQUE,chat TEXT,project TEXT,mode TEXT,model TEXT,prompt TEXT,status TEXT,created REAL,updated REAL,result TEXT,options TEXT);
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,job TEXT,kind TEXT,payload TEXT,created REAL);
             CREATE INDEX IF NOT EXISTS events_job ON events(job,seq);
+            CREATE TABLE IF NOT EXISTS memory_opt_in(device TEXT PRIMARY KEY,enabled INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS push_tokens(device TEXT PRIMARY KEY,token TEXT);
             CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,job TEXT,action TEXT,status TEXT,created REAL);
             """)

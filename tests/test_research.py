@@ -1,4 +1,5 @@
-import unittest,tempfile,socket
+import unittest,tempfile,socket,io
+from PIL import Image
 from pathlib import Path
 from unittest.mock import patch
 from relay import research
@@ -21,8 +22,9 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(page["images"][0][1],"https://example.com/car.jpg")
 
     def test_real_image_cache(self):
+        buf=io.BytesIO();Image.new("RGB",(640,480),"blue").save(buf,format="PNG")
         with tempfile.TemporaryDirectory() as d:
-            with patch("relay.research.public_fetch",return_value=("https://example.com/photo","image/png",b"\x89PNG\r\n\x1a\nexample","utf-8")):
+            with patch("relay.research.public_fetch",return_value=("https://example.com/photo","image/png",buf.getvalue(),"utf-8")):
                 url=research.cache_image("https://example.com/photo",Path(d),"relay.example.com")
             self.assertRegex(url,r"^https://relay.example.com/api/nova/media/[0-9a-f]{64}\.png$")
             self.assertEqual(len(list(Path(d).iterdir())),1)

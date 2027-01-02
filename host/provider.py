@@ -99,3 +99,4 @@ class Provider:
             if any(not c["id"] or not c["function"]["name"] for c in calls.values()): raise RuntimeError("Invalid tool call")
             msg["tool_calls"]=[calls[k] for k in sorted(calls)]
         return msg,finish,stats
+

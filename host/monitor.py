@@ -38,3 +38,4 @@ def metrics():
                     if len(fields)==7: result["gpu"].append(dict(zip(("name","utilization","temperature","vram_used","vram_total","clock_mhz","power_w"),[fields[0].strip()]+[number(x) for x in fields[1:]])))
         except (OSError,subprocess.TimeoutExpired): pass
     return result
+

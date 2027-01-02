@@ -7,10 +7,12 @@ from host.internet import public_query, _relevance, _language_relevant
 from host.keyless_search import PROVIDERS, FUNCTIONS, TECH
 from relay.wss_crypto import valid_id
 from relay import research as visual_research
+from relay.memory_vault import Vault
 
 class State:
     def __init__(self, path, hosts):
         self.path=Path(path); self.hosts=hosts; self.lock=threading.RLock()
+        self.vault=Vault(self.path.parent/"memory.sqlite3")
         self.enabled={k:True for k in PROVIDERS}
         if self.path.exists():
             saved=json.loads(self.path.read_text())
@@ -243,13 +245,15 @@ class Handler(BaseHTTPRequestHandler):
                     if self.path=="/admin/settings": state.configure(form.get("provider",[]))
                     else: state.queue_revoke(form.get("host",[""])[0],form.get("device",[""])[0])
                 self.send_response(303); self.send_header("Location","/admin"); self.send_header("Content-Length","0"); self.end_headers(); return
-            if self.path not in ("/api/nova/search","/api/nova/heartbeat","/api/nova/research"): self.send_body(404,{"error":"Not found"}); return
+            if self.path not in ("/api/nova/search","/api/nova/heartbeat","/api/nova/research","/api/nova/memory"): self.send_body(404,{"error":"Not found"}); return
             host=self.headers.get("X-Nova-Host","")
             if not state.authorized(host,self.headers.get("Authorization","")): self.send_body(401,{"error":"Unauthorized"}); return
             value=json.loads(self.read_body(65536))
             if not isinstance(value,dict): raise ValueError()
             if self.path.endswith("/search"):
                 self.send_body(200,{"results":state.search(value.get("query"))})
+            elif self.path.endswith("/memory"):
+                self.send_body(200,state.vault.call(host,value))
             elif self.path.endswith("/research"):
                 if not state.research_slots.acquire(False): raise RuntimeError("Research busy")
                 try: result=visual_research.research(value.get("query"),value.get("urls",[]),state.path.parent/"media",self.server.domain,value.get("images",True) is True,value.get("candidates",[]))

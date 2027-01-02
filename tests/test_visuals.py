@@ -17,3 +17,4 @@ class VisualTests(unittest.TestCase):
         self.assertIsNone(weather_card({"error":"offline"}))
         self.assertIsNone(weather_card({"current":{"temperature_2m":float("nan")}}))
         self.assertEqual(append_cards("answer",[]),"answer")
+

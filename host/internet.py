@@ -605,8 +605,19 @@ def call(name,args,cancel):
         if name=="web_extract":
             if not isinstance(args["urls"],list) or not 1<=len(args["urls"])<=4 or not all(isinstance(u,str) for u in args["urls"]): raise ValueError("Invalid page URLs")
             return search_client.research(args["query"],args["urls"],False)
-        found=search(args["query"])
-        return search_client.research(args["query"],[r["url"] for r in found["results"][:3]],True,found["results"][:3])
+        from relay.research import subject
+        from concurrent.futures import ThreadPoolExecutor
+        variants=_query_variants(args["query"])[:4]
+        def photos(q):
+            label=subject(q)
+            try: rows=search(label).get("results",[])[:4]
+            except (RuntimeError,ValueError,OSError): rows=[]
+            return search_client.research(label,[r["url"] for r in rows],True,rows)
+        with ThreadPoolExecutor(max_workers=3) as pool: found=list(pool.map(photos,variants))
+        images={}
+        for group in found:
+            for image in group.get("images",[]):images.setdefault(image["imageUrl"],image)
+        return {"pages":[p for group in found for p in group.get("pages",[])],"images":list(images.values())[:6],"note":"Photos selected by matching source metadata and decoded image checks; semantic identity is not guaranteed. No generated photos."}
     key={"get_weather":"city","web_search":"query"}.get(name)
     if not key or not isinstance(args,dict) or set(args)!={key} or not isinstance(args[key],str):
         raise ValueError("Invalid internet tool arguments")

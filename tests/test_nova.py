@@ -152,6 +152,15 @@ class NovaTests(unittest.TestCase):
         self.assertIn("PasswordAuthentication no",script)
         self.assertIn("ForceCommand /bin/false",script)
         with self.assertRaises(ValueError):remote_script("not a key!",47901)
+    def test_windows_installers_include_relay(self):
+        root=Path(__file__).resolve().parents[1]
+        iss=(root/"scripts/NovaAIHost.iss").read_text(encoding="utf-8")
+        ps=(root/"scripts/install.ps1").read_text(encoding="utf-8")
+        self.assertIn(r"..\relay\*.py",iss)
+        self.assertIn("'relay'",ps)
+        self.assertIn("create_tls.py",iss)
+        self.assertIn("create_tls.py",ps)
+
     def test_require_tls_for_non_loopback(self):
         class R:pass
         with self.assertRaises(ValueError):Server(("0.0.0.0",0),R())
@@ -182,6 +191,58 @@ class NovaTests(unittest.TestCase):
                 self.assertTrue(sock.version().startswith("TLS"))
         with self.assertRaises(ssl.SSLCertVerificationError):
             with context.wrap_socket(socket.create_connection(("127.0.0.1",server.server_port),timeout=5),server_hostname="203.0.113.2"): pass
+
+    @unittest.skipUnless(importlib.util.find_spec("cryptography"),"Optional TLS certificate dependency")
+    def test_stalled_tls_handshake_does_not_block_relay_clients(self):
+        import socket
+        from scripts.create_tls import issue_certificate
+        tls=self.root/"stalled-tls"
+        cert,_,_=issue_certificate("127.0.0.1",tls)
+        rt=Runtime(self.store,{"host_id":"tls-stalled","provider_url":"http://127.0.0.1:1/v1"})
+        server=Server(("127.0.0.1",0),rt,str(cert),str(tls/"host.key"))
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        with socket.create_connection(("127.0.0.1",server.server_port),timeout=2) as stalled:
+            # First TCP client deliberately sends no TLS handshake, simulating a dead relay connection.
+            context=ssl.create_default_context(cafile=str(cert))
+            with context.wrap_socket(socket.create_connection(("127.0.0.1",server.server_port),timeout=2),server_hostname="127.0.0.1") as live:
+                self.assertTrue(live.version().startswith("TLS"))
+
+    @unittest.skipUnless(importlib.util.find_spec("cryptography"),"Optional TLS certificate dependency")
+    def test_authenticated_ping_through_transparent_tcp_relay(self):
+        import socket,socketserver,select,http.client
+        from scripts.create_tls import issue_certificate
+        tls=self.root/"tcp-relay-tls"
+        cert,_,_=issue_certificate("192.168.1.2",tls)
+        rt=Runtime(self.store,{"host_id":"pinned-relay","provider_url":"http://127.0.0.1:1/v1"})
+        server=Server(("127.0.0.1",0),rt,str(cert),str(tls/"host.key"))
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        class Forwarder(socketserver.BaseRequestHandler):
+            def handle(self):
+                with socket.create_connection(("127.0.0.1",server.server_port),timeout=3) as upstream:
+                    peers={self.request:upstream,upstream:self.request}
+                    while True:
+                        readable,_,_=select.select(list(peers),[],[],3)
+                        if not readable:return
+                        for source in readable:
+                            data=source.recv(65536)
+                            if not data:return
+                            peers[source].sendall(data)
+        class ForwardingServer(socketserver.ThreadingTCPServer):
+            daemon_threads=True
+        relay=ForwardingServer(("127.0.0.1",0),Forwarder)
+        threading.Thread(target=relay.serve_forever,daemon=True).start()
+        self.addCleanup(relay.server_close);self.addCleanup(relay.shutdown)
+        token=self.store.pair(self.store.invite(),"relay-test")["token"]
+        context=ssl.create_default_context(cafile=str(cert))
+        # The relay address is not named in the certificate. Validate the original paired Host identity.
+        with context.wrap_socket(socket.create_connection(relay.server_address,timeout=3),server_hostname="192.168.1.2") as client:
+            request=("GET /v1/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer "+token+"\r\nConnection: close\r\n\r\n").encode()
+            client.sendall(request)
+            response=http.client.HTTPResponse(client);response.begin()
+            self.assertEqual(response.status,200)
+            self.assertEqual(json.loads(response.read())["host_id"],"pinned-relay")
 
     @unittest.skipUnless(importlib.util.find_spec("cryptography"),"Optional TLS certificate dependency")
     def test_https_pairing(self):

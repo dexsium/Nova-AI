@@ -22,13 +22,16 @@ struct PairResponse: Decodable { let device_id: String; let token: String; let h
 struct ModelInfo: Codable, Identifiable { let id: String; let context_length: Int?; let max_model_len: Int? }
 struct Models: Decodable { let data: [ModelInfo] }
 struct HostStatus: Decodable { let host_id: String; let strata: Bool; let models: [ModelInfo]; let active_jobs: Int; let internet_tools: [String]?; let remote_address: String? }
+struct NovaMemoryEntry: Decodable, Identifiable { let id: String; let fact: String; let created: Double }
+struct NovaMemorySnapshot: Decodable { let enabled: Bool; let entries: [NovaMemoryEntry] }
 enum NovaPlugin: String, Identifiable {
     case webSearch = "web_search"
     case weather = "get_weather"
+    case deepResearch = "deep_research"
     var id: String { rawValue }
-    var title: String { self == .webSearch ? "Поиск в интернете" : "Погода" }
-    var icon: String { self == .webSearch ? "globe" : "cloud.sun" }
-    var detail: String { self == .webSearch ? "Найти актуальные сведения и источники" : "Проверить текущую погоду и прогноз" }
+    var title: String { switch self { case .webSearch: "Поиск в интернете"; case .weather: "Погода"; case .deepResearch: "Глубокое исследование" } }
+    var icon: String { switch self { case .webSearch: "globe"; case .weather: "cloud.sun"; case .deepResearch: "doc.text.magnifyingglass" } }
+    var detail: String { switch self { case .webSearch: "Актуальные сведения и источники"; case .weather: "Текущая погода и прогноз"; case .deepResearch: "Несколько запросов, чтение и сравнение источников" } }
 }
 struct Project: Codable, Identifiable { let id: String; let name: String; let path: String; let mode: String }
 struct Chat: Codable, Identifiable { let id: String; let title: String; let model: String; let archived: Int; let pinned: Int; let updated: Double }
