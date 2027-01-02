@@ -21,6 +21,7 @@ struct Invitation: Codable {
 struct PairResponse: Decodable { let device_id: String; let token: String; let host_id: String }
 struct ModelInfo: Codable, Identifiable { let id: String; let context_length: Int?; let max_model_len: Int? }
 struct Models: Decodable { let data: [ModelInfo] }
+struct HostPing: Decodable { let host_id: String }
 struct HostStatus: Decodable { let host_id: String; let strata: Bool; let models: [ModelInfo]; let active_jobs: Int; let internet_tools: [String]?; let remote_address: String? }
 enum NovaPlugin: String, Identifiable {
     case webSearch = "web_search"
@@ -383,10 +384,31 @@ private struct RelayTransientError: LocalizedError {
     let message: String
     var errorDescription: String? {message}
 }
+// A socket is leased to exactly one encrypted request at a time.
+private actor NovaRelayIdleSocket {
+    private var idle: URLSessionWebSocketTask?
+    private var returnedAt = Date.distantPast
+    func take() -> URLSessionWebSocketTask? {
+        let socket = idle
+        idle = nil
+        guard let socket else { return nil }
+        if Date().timeIntervalSince(returnedAt) > 20 || socket.state != .running {
+            socket.cancel(with: .normalClosure, reason: nil)
+            return nil
+        }
+        return socket
+    }
+    func put(_ socket: URLSessionWebSocketTask) {
+        idle?.cancel(with: .normalClosure, reason: nil)
+        idle = socket
+        returnedAt = Date()
+    }
+}
 final class NovaRelayClient: @unchecked Sendable {
     let url:URL; let host:String; let credential:String; let kind:String; let token:String
     private let encryptionKey:SymmetricKey
     private let session:URLSession
+    private let idleSocket = NovaRelayIdleSocket()
     private struct Reply: Decodable { let status:Int; let data:Data }
     static func validID(_ value:String)->Bool { UUID(uuidString:value)?.uuidString.lowercased()==value }
     static func validURL(_ value:String)->Bool {
@@ -419,7 +441,7 @@ final class NovaRelayClient: @unchecked Sendable {
     func get<T:Decodable>(_ path:String, body:[String:Any]?=nil) async throws -> T {
         for attempt in 0..<3 {
             try Task.checkCancellation()
-            do {return try await requestOnce(path,body:body)}
+            do {return try await requestUsingIdleSocket(path, body: body)}
             catch {
                 try Task.checkCancellation()
                 guard attempt<2,Self.canRetry(error,path:path,body:body) else{throw error}
@@ -427,6 +449,27 @@ final class NovaRelayClient: @unchecked Sendable {
             }
         }
         throw APIError(message:"Не удалось восстановить соединение с Relay")
+    }
+    private func requestUsingIdleSocket<T: Decodable>(_ path: String, body: [String: Any]?) async throws -> T {
+        // Never repeat or risk a stale pooled connection for non-idempotent writes.
+        guard kind == "device", body == nil else { return try await requestOnce(path, body: body) }
+        let reused = await idleSocket.take()
+        let socket = reused ?? session.webSocketTask(with: url)
+        if reused == nil {
+            socket.maximumMessageSize = 16_004_096
+            socket.resume()
+        }
+        do {
+            let value: T = try await requestOnce(path, body: nil, sharedSocket: socket)
+            await idleSocket.put(socket)
+            return value
+        } catch {
+            socket.cancel(with: .goingAway, reason: nil)
+            try Task.checkCancellation()
+            // Older relays may close after one response; a read can safely fall back.
+            if reused != nil { return try await requestOnce(path, body: nil) }
+            throw error
+        }
     }
     // A dedicated sequential encrypted channel for event delivery, without a new TLS handshake for every batch.
     // Older relays close after a single reply; the caller can resume from the last sequence.
@@ -472,7 +515,7 @@ final class NovaRelayClient: @unchecked Sendable {
             socket.maximumMessageSize=16_004_096
             socket.resume()
         }
-        let timeout=Task { try await Task.sleep(nanoseconds:85_000_000_000); socket.cancel(with:.goingAway,reason:nil) }
+        let timeout=Task { try await Task.sleep(nanoseconds:(path == "/v1/ping" ? 8_000_000_000 : 85_000_000_000)); socket.cancel(with:.goingAway,reason:nil) }
         defer {timeout.cancel();if sharedSocket == nil {socket.cancel(with:.normalClosure,reason:nil)}}
         return try await withTaskCancellationHandler(operation:{
             try await socket.send(.string(String(decoding:data,as:UTF8.self)))

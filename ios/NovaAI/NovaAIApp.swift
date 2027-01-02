@@ -188,7 +188,7 @@ struct RootView:View {
         }
         .onReceive(NotificationCenter.default.publisher(for:Notification.Name("NovaPushToken"))){_ in Task{await state.registerPush()}}
         .onReceive(NotificationCenter.default.publisher(for:Notification.Name("NovaPushJob"))){_ in historyOpen=false;selection=0;Task{await state.openPushJob()}}
-        .onChange(of:phase){_,value in if value == .active {Task{await state.refresh()}};if value == .background && faceID {browserPage=nil;unlocked=false}}
+        .onChange(of:phase){_,value in if value == .active {Task{await state.refresh(coalesce: true)}};if value == .background && faceID {browserPage=nil;unlocked=false}}
         .alert("Nova AI",isPresented:Binding(get:{!state.error.isEmpty},set:{if !$0 {state.error=""}})){Button("Хорошо"){state.error=""}} message:{Text(state.error)}
     }
     private func unlock(){let context=LAContext();context.evaluatePolicy(.deviceOwnerAuthentication,localizedReason:"Открыть Nova AI"){success,_ in DispatchQueue.main.async{unlocked=success}}}
@@ -341,10 +341,12 @@ struct ChatView: View {
     private var running: Bool { state.activeJob.map { !$0.terminal } ?? false }
     private var hasImage: Bool { state.attachments.contains{$0.mime.hasPrefix("image/")} }
     private var canSend: Bool {
-        (!prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImage) && state.outgoingMessage == nil && !state.busy && !importingPhotos && state.connected && !state.model.isEmpty
+        (!prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImage) && state.outgoingMessage == nil && !state.busy && !importingPhotos && state.connected && state.strata && !state.model.isEmpty
     }
     private var connection: String {
-        state.connected ? "Подключен" : (state.current?.relay_url != nil ? "Переподключение…" : "Нет соединения")
+        if !state.connected { return state.current?.relay_url != nil ? "Переподключение…" : "Нет соединения" }
+        if state.checkingModel && !state.strata { return "Проверка модели…" }
+        return state.strata ? "Подключен" : "Модель недоступна"
     }
     var body: some View {
         NavigationStack {
@@ -428,7 +430,7 @@ struct ChatView: View {
             VStack(spacing: 4) {
                 Text("Nova AI").font(.system(size: 20, weight: .semibold))
                 HStack(spacing: 6) {
-                    Circle().fill(state.connected ? Color.green : Color.orange).frame(width: 7, height: 7)
+                    Circle().fill(state.connected && state.strata ? Color.green : Color.orange).frame(width: 7, height: 7)
                     Text(connection).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
