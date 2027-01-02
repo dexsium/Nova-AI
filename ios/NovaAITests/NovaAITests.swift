@@ -127,6 +127,30 @@ final class NovaAITests: XCTestCase {
             XCTAssertNil(NovaBrowserPage(url: URL(string: value)!))
         }
     }
+    func testUnreadOnlyForCompletedJobsLeftByUser() throws {
+        func job(_ id:String,_ status:String,_ result:String?=nil)->Job {
+            Job(id:id,chat:"chat",project:nil,mode:"chat",model:"test",prompt:"Hi",status:status,created:0,updated:1,result:result)
+        }
+        var tracker=NovaUnreadTracker()
+        XCTAssertFalse(tracker.complete(job("old","completed","old answer"),activeChat:nil))
+        tracker.leave(job("foreign","running"),submittedJobID:nil)
+        XCTAssertTrue(tracker.pending.isEmpty)
+        tracker.leave(job("one","running"),submittedJobID:"one")
+        XCTAssertTrue(tracker.unread.isEmpty)
+        XCTAssertFalse(tracker.complete(job("one","running"),activeChat:"other"))
+        XCTAssertTrue(tracker.complete(job("one","completed","answer"),activeChat:"other"))
+        XCTAssertEqual(tracker.unread,["chat"])
+        tracker=try JSONDecoder().decode(NovaUnreadTracker.self,from:JSONEncoder().encode(tracker))
+        XCTAssertTrue(tracker.read("chat"))
+        XCTAssertTrue(tracker.unread.isEmpty)
+        XCTAssertFalse(tracker.complete(job("one","completed","answer"),activeChat:"other"))
+        tracker.leave(job("two","running"),submittedJobID:"two")
+        XCTAssertTrue(tracker.complete(job("two","completed","seen"),activeChat:"chat"))
+        XCTAssertTrue(tracker.unread.isEmpty)
+        tracker.leave(job("three","running"),submittedJobID:"three")
+        XCTAssertTrue(tracker.complete(job("three","failed","error"),activeChat:"other"))
+        XCTAssertTrue(tracker.unread.isEmpty)
+    }
     func testJobState() {
         let job=Job(id:"1",chat:"1",project:nil,mode:"chat",model:"test",prompt:"Hi",status:"completed",created:0,updated:1,result:"ok")
         XCTAssertTrue(job.terminal)

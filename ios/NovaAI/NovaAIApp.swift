@@ -1189,7 +1189,10 @@ struct HistoryView: View {
                     .truncationMode(.tail)
                     .layoutPriority(1)
                 Spacer(minLength: 0)
-                if active { Circle().fill(NovaPalette.accent).frame(width: 6, height: 6) }
+                if !active && state.unreadChats.contains(chat.id) {
+                    Circle().fill(NovaPalette.accent).frame(width: 6, height: 6)
+                        .accessibilityLabel("Новый ответ")
+                }
             }
             .padding(.horizontal, 2).padding(.vertical, 9)
             .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)

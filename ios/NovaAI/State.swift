@@ -22,6 +22,26 @@ struct NovaTypingBuffer {
     }
     mutating func reset() { pending.removeAll(); offset=0; batchRate=1 }
 }
+// Persist only jobs that the user left before their answer was available.
+struct NovaUnreadTracker:Codable {
+    var pending:[String:String]=[:]
+    var unread:Set<String>=[]
+    mutating func leave(_ job:Job, submittedJobID:String?) {
+        guard !job.terminal,submittedJobID==job.id || pending[job.id]==job.chat else{return}
+        pending[job.id]=job.chat
+    }
+    @discardableResult mutating func read(_ chat:String)->Bool {unread.remove(chat) != nil}
+    @discardableResult mutating func complete(_ job:Job,activeChat:String?)->Bool {
+        guard job.terminal,pending[job.id]==job.chat else{return false}
+        pending.removeValue(forKey:job.id)
+        // The Host writes the assistant message atomically with the terminal result.
+        if activeChat != job.chat, ["completed","length","needs_review"].contains(job.status),
+           let result=job.result,!result.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+            unread.insert(job.chat)
+        }
+        return true
+    }
+}
 @MainActor final class NovaState: ObservableObject {
     @Published var endpoints:[Endpoint] = []
     @Published var current:Endpoint?
@@ -36,6 +56,11 @@ struct NovaTypingBuffer {
     @Published var approvals:[Approval]=[]
     @Published var messages:[Message]=[]
     @Published var activeChat:String?
+    @Published private var unreadTracker=NovaUnreadTracker()
+    var unreadChats:Set<String> {unreadTracker.unread}
+    private var departedJobs:[String:String] {unreadTracker.pending}
+    private var submittedJobID:String?
+    private var unreadPoll:Task<Void,Never>?
     @Published var activeJob:Job?
     @Published var events:[AgentEvent]=[]
     @Published private(set) var liveContent=""
@@ -91,12 +116,13 @@ struct NovaTypingBuffer {
         }
         networkMonitor.start(queue:DispatchQueue(label:"NovaAI.Network"))
     }
-    deinit { networkMonitor.cancel(); reconnectTask?.cancel(); refreshTask?.cancel() }
+    deinit { networkMonitor.cancel(); reconnectTask?.cancel(); refreshTask?.cancel(); unreadPoll?.cancel() }
     func select(_ endpoint:Endpoint) {
         guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return}
+        unreadPoll?.cancel();unreadPoll=nil;unreadTracker=NovaUnreadTracker();submittedJobID=nil
         watcher?.cancel();resetTyping(); reconnectTask?.cancel(); reconnectTask=nil; reconnectDelay=3; api=nil; memory=nil; memoryBusy=false; memoryError=""; current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;metricsError="";availablePlugins=[];selectedPlugin=nil;attachments=[]
         guard let token=Keychain.get(endpoint.host_id) else { error="Компьютер не сопряжён"; return }
-        do { api=try API(endpoint:endpoint,token:token,preferRemote:preferRemote); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
+        do { api=try API(endpoint:endpoint,token:token,preferRemote:preferRemote); loadCache(); loadUnread(); startUnreadPoll(); Task { await refresh() } } catch { self.error=error.localizedDescription }
     }
     @discardableResult func pair(_ invite:Invitation) async -> Bool {
         guard invite.expires>Date().timeIntervalSince1970 else { pairingError="Приглашение истекло"; return false }
@@ -137,6 +163,7 @@ struct NovaTypingBuffer {
     }
     func disconnect() {
         guard outgoingBody == nil else{error="Сначала повтори отправку или убери неотправленное сообщение.";return}
+        unreadPoll?.cancel();unreadPoll=nil;unreadTracker=NovaUnreadTracker();submittedJobID=nil
         watcher?.cancel();resetTyping(); reconnectTask?.cancel(); reconnectTask=nil; api=nil; memory=nil; memoryBusy=false; memoryError=""; connected=false
         if let ep=current { Keychain.delete(ep.id); endpoints.removeAll {$0.id==ep.id}; UserDefaults.standard.set(try? JSONEncoder().encode(endpoints),forKey:"hosts") }
         current=nil; activeChat=nil; messages=[];events=[];liveContent="";chats=[];jobs=[];selectedPlugin=nil;availablePlugins=[];attachments=[]
@@ -156,7 +183,8 @@ struct NovaTypingBuffer {
             let client=try API(endpoint:updated,token:token,preferRemote:preferRemote)
             endpoints=endpoints.map { $0.id == ep.id ? updated : $0 }
             UserDefaults.standard.set(try JSONEncoder().encode(endpoints),forKey:"hosts")
-            current=updated; api=client; memoryBusy=false
+            unreadPoll?.cancel();unreadPoll=nil
+            current=updated; api=client; memoryBusy=false;startUnreadPoll()
         } catch { self.error=error.localizedDescription }
     }
     private var cacheURL:URL? {
@@ -261,16 +289,69 @@ struct NovaTypingBuffer {
         guard let api else{return}
         do{let _:JSONValue=try await api.get("/v1/chats/"+id+"/update",body:fields);await refresh()}catch{self.error=error.localizedDescription}
     }
-    func newChat() {guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return};watcher?.cancel();resetTyping();activeChat=nil;activeJob=nil;messages=[];events=[];liveContent="";project=nil;selectedPlugin=nil;attachments=[]}
+    private var unreadKey:String? { current.map { "nova.unread.v1."+($0.id) } }
+    private func loadUnread() {
+        guard let key=unreadKey,let data=UserDefaults.standard.data(forKey:key),
+              let saved=try? JSONDecoder().decode(NovaUnreadTracker.self,from:data) else{return}
+        unreadTracker=saved
+    }
+    private func saveUnread() {
+        guard let key=unreadKey,let data=try? JSONEncoder().encode(unreadTracker) else{return}
+        UserDefaults.standard.set(data,forKey:key)
+    }
+    private func markRead(_ chat:String) {
+        if unreadTracker.read(chat) {saveUnread()}
+    }
+    private func completeDepartedJob(_ job:Job) {
+        if unreadTracker.complete(job,activeChat:activeChat) {saveUnread()}
+    }
+    private func startUnreadPoll() {
+        guard unreadPoll==nil,!departedJobs.isEmpty,let api,let host=current?.id else{return}
+        unreadPoll=Task { @MainActor [weak self] in
+            guard let self else{return}
+            while !Task.isCancelled,self.current?.id==host,self.api === api,!self.departedJobs.isEmpty {
+                for (id,chat) in Array(self.departedJobs) {
+                    if Task.isCancelled || self.current?.id != host || self.api !== api {return}
+                    guard let job:Job=try? await api.get("/v1/jobs/"+id),
+                          !Task.isCancelled,self.current?.id==host,self.api === api,
+                          job.chat==chat,self.departedJobs[id]==chat else{continue}
+                    self.jobs.removeAll{$0.id==id};self.jobs.insert(job,at:0)
+                    if job.terminal {self.completeDepartedJob(job)}
+                }
+                if !self.departedJobs.isEmpty {try? await Task.sleep(for:.seconds(3))}
+            }
+            if !Task.isCancelled,self.current?.id==host {self.unreadPoll=nil}
+        }
+    }
+    func newChat() {
+        guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return}
+        if let job=activeJob {
+            unreadTracker.leave(job,submittedJobID:submittedJobID);saveUnread()
+        }
+        submittedJobID=nil
+        watcher?.cancel();resetTyping();activeChat=nil;activeJob=nil;messages=[];events=[];liveContent="";project=nil;selectedPlugin=nil;attachments=[]
+        startUnreadPoll()
+        if !departedJobs.isEmpty {Task {await refresh(reportErrors:false)}}
+    }
     func open(_ chat:Chat) async {
         guard outgoingBody == nil else{error="Сначала повтори отправку или убери неотправленное сообщение.";return}
-        newChat();activeChat=chat.id
+        if activeChat==chat.id {markRead(chat.id);return}
+        newChat();activeChat=chat.id;markRead(chat.id)
         if let latest = jobs.filter({$0.chat == chat.id}).max(by: {$0.created < $1.created}), let id=latest.project, projects.contains(where: {$0.id == id}) { project=id }
         if let u=messageCache(chat.id),let d=try? Data(contentsOf:u),let v=try? JSONDecoder().decode([Message].self,from:d){messages=withImages(v,chat:chat.id)}
         guard let api else{return}
         do {
-            let rows:[Message]=try await api.get("/v1/chats/"+chat.id+"/messages");messages=withImages(rows,chat:chat.id);saveMessages(chat.id)
-            if let job=jobs.first(where:{$0.chat==chat.id && !$0.terminal}) {watch(job)}
+            var runningJob:Job?
+            if let latest=jobs.filter({$0.chat==chat.id}).max(by:{$0.created<$1.created}),!latest.terminal {
+                runningJob=(try? await api.get("/v1/jobs/"+latest.id)) ?? latest
+            }
+            let rows:[Message]=try await api.get("/v1/chats/"+chat.id+"/messages")
+            guard self.api === api,activeChat==chat.id else{return}
+            messages=withImages(rows,chat:chat.id);saveMessages(chat.id)
+            if let job=runningJob {
+                if job.terminal {completeDepartedJob(job)}
+                else {watch(job)}
+            }
         } catch {self.error=error.localizedDescription}
     }
     func send(_ prompt:String) async {
@@ -300,7 +381,8 @@ struct NovaTypingBuffer {
         do {job=try await api.get("/v1/jobs",body:body)}
         catch {outgoingFailure="Не удалось подтвердить отправку. Повтори отправку — сообщение не будет продублировано.";return}
         guard self.api === api else{return}
-        activeChat=job.chat
+        activeChat=job.chat;submittedJobID=job.id;markRead(job.chat)
+        jobs.removeAll{$0.id==job.id};jobs.insert(job,at:0)
         let images=pending.images ?? []
         do {try rememberImages(images,job:job)} catch {self.error="Не удалось сохранить фотографии в истории: "+error.localizedDescription}
         var confirmed=pending;confirmed.created=job.created
@@ -379,6 +461,7 @@ struct NovaTypingBuffer {
                         }
                         // Keep the live answer visible until the final message is ready.
                         self.resetTyping(); self.activeJob=updated
+                        self.completeDepartedJob(updated)
                         self.liveContent=""
                         await self.refresh();return
                     }
@@ -411,7 +494,16 @@ struct NovaTypingBuffer {
         }
     }
     func registerPush() async {guard let api,let token=UserDefaults.standard.string(forKey:"apnsToken") else{return};do{let _:JSONValue=try await api.get("/v1/push",body:["token":token])}catch{/* Next registration may retry; do not interrupt chat. */}}
-    func openPushJob() async {guard let api,let id=UserDefaults.standard.string(forKey:"pushJob") else{return};do{let job:Job=try await api.get("/v1/jobs/"+id);activeChat=job.chat;watch(job);UserDefaults.standard.removeObject(forKey:"pushJob")}catch{self.error=error.localizedDescription}}
+    func openPushJob() async {
+        guard outgoingBody==nil,let api,let id=UserDefaults.standard.string(forKey:"pushJob") else{return}
+        do {
+            let job:Job=try await api.get("/v1/jobs/"+id)
+            guard self.api === api else{return}
+            if activeChat != job.chat {newChat();activeChat=job.chat}
+            markRead(job.chat);watch(job)
+            UserDefaults.standard.removeObject(forKey:"pushJob")
+        } catch {self.error=error.localizedDescription}
+    }
     func settings() async {
         guard let api, connected || !api.isRelay else{return}
         do { devices=try await api.get("/v1/devices");skills=try await api.get("/v1/skills") } catch { self.error=error.localizedDescription }
