@@ -116,8 +116,8 @@ struct RootView:View {
                     }
                     Group {
                         LinearGradient(
-                            colors: [NovaPalette.canvas.opacity(reduceTransparency ? 1 : 0.82),
-                                     NovaPalette.canvas.opacity(reduceTransparency ? 1 : 0.48)],
+                            colors: [NovaPalette.canvas.opacity(reduceTransparency ? 1 : 0.88),
+                                     NovaPalette.canvas.opacity(reduceTransparency ? 1 : 0.76)],
                             startPoint: .leading, endPoint: .trailing
                         )
                             .opacity(Double(backdropProgress))
@@ -188,7 +188,7 @@ struct RootView:View {
         }
         .onReceive(NotificationCenter.default.publisher(for:Notification.Name("NovaPushToken"))){_ in Task{await state.registerPush()}}
         .onReceive(NotificationCenter.default.publisher(for:Notification.Name("NovaPushJob"))){_ in historyOpen=false;selection=0;Task{await state.openPushJob()}}
-        .onChange(of:phase){_,value in if value == .active {Task{await state.refresh()}};if value == .background && faceID {browserPage=nil;unlocked=false}}
+        .onChange(of:phase){_,value in if value == .active {Task{await state.refresh(coalesce: true)}};if value == .background && faceID {browserPage=nil;unlocked=false}}
         .alert("Nova AI",isPresented:Binding(get:{!state.error.isEmpty},set:{if !$0 {state.error=""}})){Button("Хорошо"){state.error=""}} message:{Text(state.error)}
     }
     private func unlock(){let context=LAContext();context.evaluatePolicy(.deviceOwnerAuthentication,localizedReason:"Открыть Nova AI"){success,_ in DispatchQueue.main.async{unlocked=success}}}
@@ -341,10 +341,12 @@ struct ChatView: View {
     private var running: Bool { state.activeJob.map { !$0.terminal } ?? false }
     private var hasImage: Bool { state.attachments.contains{$0.mime.hasPrefix("image/")} }
     private var canSend: Bool {
-        (!prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImage) && state.outgoingMessage == nil && !state.busy && !importingPhotos && state.connected && !state.model.isEmpty
+        (!prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImage) && state.outgoingMessage == nil && !state.busy && !importingPhotos && state.connected && state.strata && !state.model.isEmpty
     }
     private var connection: String {
-        state.connected ? "Подключен" : (state.current?.relay_url != nil ? "Переподключение…" : "Нет соединения")
+        if !state.connected { return state.current?.relay_url != nil ? "Переподключение…" : "Нет соединения" }
+        if state.checkingModel && !state.strata { return "Проверка модели…" }
+        return state.strata ? "Подключен" : "Модель недоступна"
     }
     var body: some View {
         NavigationStack {
@@ -428,7 +430,7 @@ struct ChatView: View {
             VStack(spacing: 4) {
                 Text("Nova AI").font(.system(size: 20, weight: .semibold))
                 HStack(spacing: 6) {
-                    Circle().fill(state.connected ? Color.green : Color.orange).frame(width: 7, height: 7)
+                    Circle().fill(state.connected && state.strata ? Color.green : Color.orange).frame(width: 7, height: 7)
                     Text(connection).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -957,9 +959,12 @@ private struct ReasoningPicker: View {
 }
 struct HistoryView: View {
     @EnvironmentObject var state: NovaState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var archived = false
+    @State private var searching = false
     @State private var rename: Chat?
+    @State private var pendingDelete: Chat?
     @State private var title = ""
     @FocusState private var searchFocused: Bool
     let isOpen: Bool
@@ -967,47 +972,59 @@ struct HistoryView: View {
     let newChat: () -> Void
     let close: () -> Void
     let openSettings: () -> Void
+    private var hasArchived: Bool { state.chats.contains { $0.archived == 1 } }
     private var filtered: [Chat] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return state.chats.filter {
             ($0.archived == 1) == archived && (term.isEmpty || $0.title.localizedCaseInsensitiveContains(term))
         }.sorted { $0.updated > $1.updated }
     }
+    private func stopSearch() {
+        searchFocused = false
+        searching = false
+        query = ""
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Text(archived ? "Архив" : "Диалоги").font(.title2.weight(.semibold))
-                Spacer()
-                NovaIconButton(icon: "sidebar.left", title: "Закрыть историю") { searchFocused = false; close() }
-            }
-            .padding(.leading, 20).padding(.trailing, 10).padding(.vertical, 8)
-            HStack(spacing: 9) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Поиск диалогов", text: $query)
-                    .font(.subheadline)
-                    .focused($searchFocused)
-                    .submitLabel(.search)
-                if !query.isEmpty {
-                    Button { query = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                    }.buttonStyle(.plain).accessibilityLabel("Очистить поиск")
+            HStack(spacing: 16) {
+                Button {
+                    stopSearch()
+                    if archived { archived = false } else { close() }
+                } label: {
+                    Label("Главная", systemImage: "house")
+                        .font(.system(size: 19, weight: .medium))
+                        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if hasArchived {
+                    Button {
+                        stopSearch()
+                        archived.toggle()
+                    } label: {
+                        Label(archived ? "Диалоги" : "Архив", systemImage: archived ? "bubble.left" : "archivebox")
+                            .font(.system(size: 19, weight: .medium))
+                            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    .transition(.opacity)
                 }
             }
-            .padding(12)
-            .background(NovaPalette.surface, in: RoundedRectangle(cornerRadius: 12))
-            .padding(.horizontal, 16).padding(.bottom, 8)
-            Button {
-                searchFocused = false
-                archived.toggle()
-            } label: {
+            .padding(.horizontal, 24).padding(.top, 36).padding(.bottom, 20)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: hasArchived)
+            if searching {
                 HStack(spacing: 10) {
-                    Image(systemName: archived ? "bubble.left.and.bubble.right" : "archivebox")
-                        .foregroundStyle(NovaPalette.accent).frame(width: 20)
-                    Text(archived ? "Все диалоги" : "Архив").font(.subheadline.weight(.medium))
-                    Spacer()
-                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-                }.padding(.horizontal, 20).frame(minHeight: 44).contentShape(Rectangle())
-            }.buttonStyle(.plain)
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Поиск диалогов", text: $query)
+                        .focused($searchFocused).submitLabel(.search)
+                    Button { stopSearch() } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }.buttonStyle(.plain).accessibilityLabel("Закрыть поиск")
+                }
+                .padding(12)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.horizontal, 20).padding(.bottom, 8)
+                .onAppear { searchFocused = true }
+            }
             List {
                 let pinned = filtered.filter { $0.pinned == 1 }
                 let recent = filtered.filter { $0.pinned != 1 }
@@ -1015,14 +1032,14 @@ struct HistoryView: View {
                     Section {
                         ForEach(pinned) { chat in row(chat) }
                     } header: {
-                        Text("Закреплённые").font(.caption.weight(.medium)).foregroundStyle(.secondary).textCase(nil)
+                        Text("Закреплённые").font(.subheadline).foregroundStyle(.secondary).textCase(nil)
                     }
                 }
                 if !recent.isEmpty {
                     Section {
                         ForEach(recent) { chat in row(chat) }
                     } header: {
-                        Text(archived ? "В архиве" : "Недавние").font(.caption.weight(.medium)).foregroundStyle(.secondary).textCase(nil)
+                        Text(archived ? "В архиве" : "Диалоги").font(.subheadline).foregroundStyle(.secondary).textCase(nil)
                     }
                 }
                 if filtered.isEmpty {
@@ -1035,24 +1052,37 @@ struct HistoryView: View {
             .environment(\.defaultMinListRowHeight, 48)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.immediately)
+            .contentMargins(.bottom, 74, for: .scrollContent)
             .refreshable { await state.refresh() }
-            Divider().overlay(NovaPalette.line)
-            HStack(spacing: 12) {
-                Button {
-                    searchFocused = false
-                    newChat()
-                } label: {
-                    Label("Новый диалог", systemImage: "square.and.pencil")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 46)
-                        .foregroundStyle(NovaPalette.canvas)
-                        .background(NovaPalette.accent, in: RoundedRectangle(cornerRadius: 14))
-                }.buttonStyle(.plain)
-                NovaIconButton(icon: "gearshape", title: "Настройки") {
-                    searchFocused = false
-                    openSettings()
+            .overlay(alignment: .bottom) {
+                HStack(spacing: 16) {
+                    Button {
+                        stopSearch()
+                        newChat()
+                    } label: {
+                        Label("Новый диалог", systemImage: "square.and.pencil")
+                            .font(.system(size: 16, weight: .semibold))
+                            .padding(.horizontal, 19).frame(height: 48)
+                            .foregroundStyle(NovaPalette.canvas)
+                            .background(NovaPalette.accent, in: Capsule())
+                    }.buttonStyle(.plain)
+                    Spacer(minLength: 0)
+                    HStack(spacing: 0) {
+                        NovaIconButton(icon: "magnifyingglass", title: "Поиск диалогов") {
+                            if searching { stopSearch() } else { searching = true }
+                        }
+                        NovaIconButton(icon: "gearshape", title: "Настройки") {
+                            stopSearch()
+                            openSettings()
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                    .frame(height: 48)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay { Capsule().strokeBorder(Color.primary.opacity(0.13), lineWidth: 1) }
                 }
-            }.padding(.horizontal, 16).padding(.vertical, 12)
+                .padding(.horizontal, 24).padding(.bottom, 10)
+            }
         }
         .alert("Переименовать диалог", isPresented: Binding(get: { rename != nil }, set: { if !$0 { rename = nil } })) {
             TextField("Название", text: $title)
@@ -1064,7 +1094,18 @@ struct HistoryView: View {
             }
             Button("Отмена", role: .cancel) { rename = nil }
         }
-        .onChange(of: isOpen) { _, open in if !open { searchFocused = false } }
+        .confirmationDialog("Удалить чат?", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }), titleVisibility: .visible, presenting: pendingDelete) { chat in
+            Button("Удалить чат", role: .destructive) { Task { await state.deleteChat(chat.id) }; pendingDelete = nil }
+            Button("Отмена", role: .cancel) { pendingDelete = nil }
+        } message: { _ in
+            Text("Переписка будет удалена с сервера. Это действие нельзя отменить.")
+        }
+        .onChange(of: hasArchived) { _, available in
+            if !available { archived = false }
+        }
+        .onChange(of: isOpen) { _, open in
+            if !open { stopSearch(); archived = false }
+        }
         .accessibilityAction(.escape) { close() }
     }
     private func row(_ chat: Chat) -> some View {
@@ -1078,7 +1119,8 @@ struct HistoryView: View {
                     Image(systemName: "pin.fill").font(.caption).foregroundStyle(NovaPalette.accent)
                 }
                 Text(chat.title.isEmpty ? "Новый диалог" : chat.title)
-                    .font(.subheadline.weight(active ? .semibold : .regular)).lineLimit(2)
+                    .font(.system(size: 17, weight: active ? .semibold : .regular))
+                    .lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
                 if active { Circle().fill(NovaPalette.accent).frame(width: 6, height: 6) }
             }
@@ -1092,7 +1134,8 @@ struct HistoryView: View {
         .contextMenu {
             Button { rename = chat; title = chat.title } label: { Label("Переименовать", systemImage: "pencil") }
             Button { Task { await state.updateChat(chat.id, fields: ["pinned": chat.pinned == 0]) } } label: { Label(chat.pinned == 1 ? "Открепить" : "Закрепить", systemImage: "pin") }
-            Button { Task { await state.updateChat(chat.id, fields: ["archived": chat.archived == 0]) } } label: { Label(chat.archived == 1 ? "Вернуть" : "В архив", systemImage: "archivebox") }
+            Button { Task { await state.updateChat(chat.id, fields: ["archived": chat.archived == 0]) } } label: { Label(chat.archived == 1 ? "Вернуть из архива" : "Архивировать", systemImage: chat.archived == 1 ? "archivebox" : "archivebox.fill") }
+            Button(role: .destructive) { pendingDelete = chat } label: { Label("Удалить чат", systemImage: "trash") }
         }
     }
 }

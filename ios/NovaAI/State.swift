@@ -29,7 +29,10 @@ struct NovaTypingBuffer {
     @Published private(set) var connectionDetail=""
     @Published var strata=false
     @Published var models:[ModelInfo]=[]
-    @Published var model=""
+    @Published var model="" {
+        didSet { if !model.isEmpty, let id = current?.id { UserDefaults.standard.set(model, forKey: "nova.model." + id) } }
+    }
+    @Published private(set) var checkingModel = false
     @Published var chats:[Chat]=[]
     @Published var jobs:[Job]=[]
     @Published var projects:[Project]=[]
@@ -79,11 +82,13 @@ struct NovaTypingBuffer {
             let remoteFirst = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
             Task { @MainActor in
                 guard let self else { return }
-                self.preferRemote = remoteFirst
-                await self.api?.resetRoutes(preferRemote: remoteFirst)
+                if self.preferRemote != remoteFirst {
+                    self.preferRemote = remoteFirst
+                    await self.api?.resetRoutes(preferRemote: remoteFirst)
+                }
                 self.reconnectTask?.cancel(); self.reconnectTask = nil
                 self.reconnectDelay = 3
-                await self.refresh()
+                await self.refresh(coalesce: true)
             }
         }
         networkMonitor.start(queue:DispatchQueue(label:"NovaAI.Network"))
@@ -91,9 +96,9 @@ struct NovaTypingBuffer {
     deinit { networkMonitor.cancel(); reconnectTask?.cancel(); refreshTask?.cancel() }
     func select(_ endpoint:Endpoint) {
         guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return}
-        watcher?.cancel();resetTyping(); reconnectTask?.cancel(); reconnectTask=nil; reconnectDelay=3; api=nil; current=endpoint; connected=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;metricsError="";availablePlugins=[];selectedPlugin=nil;attachments=[]
+        watcher?.cancel();resetTyping(); reconnectTask?.cancel(); reconnectTask=nil; reconnectDelay=3; api=nil; current=endpoint; connected=false; strata=false; checkingModel=false; activeChat=nil; activeJob=nil; messages=[]; events=[];liveContent=""; chats=[]; jobs=[]; projects=[]; models=[]; model=""; metrics=nil;metricsError="";availablePlugins=[];selectedPlugin=nil;attachments=[]
         guard let token=Keychain.get(endpoint.host_id) else { error="Компьютер не сопряжён"; return }
-        do { api=try API(endpoint:endpoint,token:token,preferRemote:preferRemote); loadCache(); Task { await refresh() } } catch { self.error=error.localizedDescription }
+        do { api=try API(endpoint:endpoint,token:token,preferRemote:preferRemote); loadCache(); Task { await refresh(coalesce: true) } } catch { self.error=error.localizedDescription }
     }
     @discardableResult func pair(_ invite:Invitation) async -> Bool {
         guard invite.expires>Date().timeIntervalSince1970 else { pairingError="Приглашение истекло"; return false }
@@ -134,7 +139,7 @@ struct NovaTypingBuffer {
     }
     func disconnect() {
         guard outgoingBody == nil else{error="Сначала повтори отправку или убери неотправленное сообщение.";return}
-        watcher?.cancel();resetTyping(); reconnectTask?.cancel(); reconnectTask=nil; api=nil; connected=false
+        watcher?.cancel();resetTyping(); reconnectTask?.cancel(); reconnectTask=nil; api=nil; connected=false; strata=false; checkingModel=false
         if let ep=current { Keychain.delete(ep.id); endpoints.removeAll {$0.id==ep.id}; UserDefaults.standard.set(try? JSONEncoder().encode(endpoints),forKey:"hosts") }
         current=nil; activeChat=nil; messages=[];events=[];liveContent="";chats=[];jobs=[];selectedPlugin=nil;availablePlugins=[];attachments=[]
     }
@@ -164,10 +169,15 @@ struct NovaTypingBuffer {
     }
     private func loadCache() {
         if let u=cacheURL,let d=try? Data(contentsOf:u),let v=try? JSONDecoder().decode([Chat].self,from:d) {chats=v}
+        if let id = current?.id, let data = UserDefaults.standard.data(forKey: "nova.models." + id),
+           let cached = try? JSONDecoder().decode([ModelInfo].self, from: data) {
+            models = cached
+            model = cached.first(where: { $0.id == UserDefaults.standard.string(forKey: "nova.model." + id) })?.id ?? cached.first?.id ?? ""
+        }
     }
-    func refresh(reportErrors: Bool = true) async {
+    func refresh(reportErrors: Bool = true, coalesce: Bool = false) async {
         if let task = refreshTask {
-            refreshAgain = true
+            if !coalesce { refreshAgain = true }
             await task.value
             return
         }
@@ -197,38 +207,69 @@ struct NovaTypingBuffer {
     }
     private func refreshOnce(reportErrors: Bool) async {
         guard let api else { return }
+        // Verify transport independently of the model and of history synchronization.
         do {
-            let status:HostStatus = try await api.get("/v1/status")
+            let ping: HostPing = try await api.get("/v1/ping")
             guard self.api === api, !Task.isCancelled else { return }
-            guard status.host_id == current?.id else { throw APIError(message:"Неверный Host") }
-            // Persist the authenticated relay address before loading other data,
-            // so losing Wi-Fi during first sync cannot lose remote configuration.
-            if current?.relay_url == nil, let remote = status.remote_address, API.validRemote(remote), API.validPin(current?.fingerprint),
-               current?.remote_address != remote, (activeJob == nil || activeJob?.terminal == true) {
-                configureRemote(remote)
-                if self.api !== api { refreshAgain = true; return }
-            }
-            let newChats:[Chat] = try await api.get("/v1/chats")
-            let newJobs:[Job] = try await api.get("/v1/jobs")
-            let newProjects:[Project] = try await api.get("/v1/projects")
-            let newApprovals:[Approval] = try await api.get("/v1/approvals")
-            guard self.api === api, !Task.isCancelled else { return }
-            connected = true; connectionDetail=""; strata = status.strata; models = status.models
+            guard ping.host_id == current?.id else { throw APIError(message: "Неверный Host") }
+            connected = true; connectionDetail = ""
             reconnectTask?.cancel(); reconnectTask = nil; reconnectDelay = 3
             if let connectionError, error == connectionError { error = "" }
             connectionError = nil
-            availablePlugins = (status.internet_tools ?? []).compactMap(NovaPlugin.init(rawValue:))
-            if let selectedPlugin, !availablePlugins.contains(selectedPlugin) { self.selectedPlugin = nil }
-            if !models.contains(where:{$0.id==model}) { model = models.first?.id ?? "" }
-            chats = newChats; jobs = newJobs; projects = newProjects; approvals = newApprovals
-            if let u=cacheURL,let d=try? JSONEncoder().encode(chats) { try? d.write(to:u,options:[.atomic,.completeFileProtection]) }
         } catch {
             guard self.api === api, !Task.isCancelled else { return }
-            connected = false
-            connectionDetail=error.localizedDescription
+            connected = false; strata = false; checkingModel = false
+            connectionDetail = error.localizedDescription
             if reportErrors && !api.isRelay { connectionError = error.localizedDescription; self.error = error.localizedDescription }
             retryConnection()
+            return
         }
+
+        // All independent reads run concurrently; a slow history download must
+        // not block the composer or mark a reachable Host as disconnected.
+        checkingModel = true
+        async let statusRead: HostStatus = api.get("/v1/status")
+        async let chatsRead: [Chat] = api.get("/v1/chats")
+        async let jobsRead: [Job] = api.get("/v1/jobs")
+        async let projectsRead: [Project] = api.get("/v1/projects")
+        async let approvalsRead: [Approval] = api.get("/v1/approvals")
+        do {
+            let status = try await statusRead
+            guard self.api === api, !Task.isCancelled else { return }
+            guard status.host_id == current?.id else { throw APIError(message: "Неверный Host") }
+            if current?.relay_url == nil, let remote = status.remote_address, API.validRemote(remote), API.validPin(current?.fingerprint),
+               current?.remote_address != remote, (activeJob == nil || activeJob?.terminal == true) {
+                configureRemote(remote)
+                if self.api !== api { checkingModel = false; refreshAgain = true; return }
+            }
+            strata = status.strata; models = status.models
+            availablePlugins = (status.internet_tools ?? []).compactMap(NovaPlugin.init(rawValue:))
+            if let selectedPlugin, !availablePlugins.contains(selectedPlugin) { self.selectedPlugin = nil }
+            if let id = current?.id, let data = try? JSONEncoder().encode(models), !models.isEmpty {
+                UserDefaults.standard.set(data, forKey: "nova.models." + id)
+            }
+            if !models.contains(where: { $0.id == model }) {
+                let preferred = current.flatMap { UserDefaults.standard.string(forKey: "nova.model." + $0.id) }
+                model = models.first(where: { $0.id == preferred })?.id ?? models.first?.id ?? ""
+            }
+        } catch {
+            guard self.api === api, !Task.isCancelled else { return }
+            strata = false; connectionDetail = error.localizedDescription
+        }
+        checkingModel = false
+
+        let nextChats = try? await chatsRead
+        let nextJobs = try? await jobsRead
+        let nextProjects = try? await projectsRead
+        let nextApprovals = try? await approvalsRead
+        guard self.api === api, !Task.isCancelled else { return }
+        if let nextChats {
+            chats = nextChats
+            if let u = cacheURL, let d = try? JSONEncoder().encode(chats) { try? d.write(to: u, options: [.atomic, .completeFileProtection]) }
+        }
+        if let nextJobs { jobs = nextJobs }
+        if let nextProjects { projects = nextProjects }
+        if let nextApprovals { approvals = nextApprovals }
     }
     private func messageCache(_ chat:String)->URL? {
         guard let host=current?.id else{return nil}
@@ -258,6 +299,27 @@ struct NovaTypingBuffer {
         guard let api else{return}
         do{let _:JSONValue=try await api.get("/v1/chats/"+id+"/update",body:fields);await refresh()}catch{self.error=error.localizedDescription}
     }
+    func deleteChat(_ id: String) async {
+        guard let api else { error = "Нет соединения с сервером"; return }
+        guard activeChat != id || outgoingBody == nil else {
+            error = "Сначала повтори отправку или убери неотправленное сообщение."
+            return
+        }
+        do {
+            let _: JSONValue = try await api.get("/v1/chats/" + id + "/delete", body: [:])
+            guard self.api === api else { return }
+            if activeChat == id { newChat() }
+            chats.removeAll { $0.id == id }
+            jobs.removeAll { $0.chat == id }
+            for url in [messageCache(id), imageCache(id)].compactMap({ $0 }) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            if let url = cacheURL, let data = try? JSONEncoder().encode(chats) {
+                try? data.write(to: url, options: [.atomic, .completeFileProtection])
+            }
+            await refresh()
+        } catch { self.error = error.localizedDescription }
+    }
     func newChat() {guard outgoingBody == nil else {error="Сначала повтори отправку или убери неотправленное сообщение.";return};watcher?.cancel();resetTyping();activeChat=nil;activeJob=nil;messages=[];events=[];liveContent="";project=nil;selectedPlugin=nil;attachments=[]}
     func open(_ chat:Chat) async {
         guard outgoingBody == nil else{error="Сначала повтори отправку или убери неотправленное сообщение.";return}
@@ -271,7 +333,7 @@ struct NovaTypingBuffer {
         } catch {self.error=error.localizedDescription}
     }
     func send(_ prompt:String) async {
-        guard api != nil,!model.isEmpty,!prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,!busy,outgoingBody == nil else{return}
+        guard api != nil, connected, strata, !model.isEmpty,!prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,!busy,outgoingBody == nil else{return}
         let submitted=attachments
         var body:[String:Any]=["request_id":UUID().uuidString,"prompt":prompt,"model":model,"mode":project == nil ? "chat" : "auto","options":["temperature":temperature,"max_tokens":maxTokens,"attachments":submitted.map{["name":$0.name,"mime":$0.mime,"data":$0.data.base64EncodedString()]}]]
         if ["low","medium","high"].contains(reasoningEffort), var options=body["options"] as? [String:Any] {
